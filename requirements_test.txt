@@ -1,0 +1,29 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+# Python packages the tests under tests/ need besides the nw-engine wheel.
+# Install: python -m pip install -r requirements_test.txt
+# Check:   python misc/check_env.py --for test [--arch cuda]
+pytest
+# tests/run_tests.py runs pytest with -n and --dist=worksteal (pytest-xdist 3.2).
+pytest-xdist>=3.2
+# tests/python/conftest.py imports it; run_tests.py -r passes --reruns.
+pytest-rerunfailures
+# run_tests.py -C passes --cov.
+pytest-cov
+# run_tests.py passes --nbmake, which runs tests/python/test_ipython.ipynb.
+nbmake
+# tests/pytest_hardtle.py (the per-test timeout of run_tests.py) compiles a
+# helper with cffi, which needs setuptools on Python 3.12 and later.
+cffi
+setuptools
+numpy
+# test_texture.py
+Pillow
+requests
+# test_memory.py
+psutil
+# test_sparse_matrix.py, test_sparse_linear_solver.py
+scipy
+# test_ad_basics.py, test_ad_tensor.py (skipped without it)
+autograd
+# tests/cpp/conftest.py and run_c_api_compat_test.py (run_tests.py --cpp)
+PyYAML

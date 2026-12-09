@@ -1,0 +1,373 @@
+// Modified for NW Engine by Shmuel Osovski, 2026; the LLVM 22 changes draw on
+// Quadrants pull request 394 by Hugh Perkins. See PROVENANCE.md.
+
+#include "taichi/codegen/cpu/codegen_cpu.h"
+
+#include "taichi/runtime/program_impls/llvm/llvm_program.h"
+#include "taichi/common/core.h"
+#include "taichi/util/io.h"
+#include "taichi/util/lang_util.h"
+#include "taichi/util/file_sequence_writer.h"
+#include "taichi/program/program.h"
+#include "taichi/ir/ir.h"
+#include "taichi/ir/statements.h"
+#include "taichi/ir/transforms.h"
+#include "taichi/ir/analysis.h"
+#include "taichi/analysis/offline_cache_util.h"
+
+#if LLVM_VERSION_MAJOR >= 16
+#include <llvm/TargetParser/Host.h>
+#else
+#include <llvm/Support/Host.h>
+#endif
+
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Transforms/IPO.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "llvm/Passes/PassBuilder.h"
+
+namespace taichi::lang {
+
+namespace {
+
+class TaskCodeGenCPU : public TaskCodeGenLLVM {
+ public:
+  using IRVisitor::visit;
+
+  TaskCodeGenCPU(int id,
+                 const CompileConfig &config,
+                 TaichiLLVMContext &tlctx,
+                 const Kernel *kernel,
+                 IRNode *ir)
+      : TaskCodeGenLLVM(id, config, tlctx, kernel, ir, nullptr) {
+    TI_AUTO_PROF
+  }
+
+  void create_offload_range_for(OffloadedStmt *stmt) override {
+    int step = 1;
+
+    // In parallel for-loops reversing the order doesn't make sense.
+    // However, we may need to support serial offloaded range for's in the
+    // future, so it still makes sense to reverse the order here.
+    if (stmt->reversed) {
+      step = -1;
+    }
+
+    auto *tls_prologue = create_xlogue(stmt->tls_prologue);
+
+    // The loop body
+    llvm::Function *body;
+    {
+      auto guard = get_function_creation_guard(
+          {llvm::PointerType::get(get_runtime_type("RuntimeContext"), 0),
+           llvm::PointerType::get(*llvm_context, 0),
+           tlctx->get_data_type<int>()});
+
+      auto loop_var = create_entry_block_alloca(PrimitiveType::i32);
+      loop_vars_llvm[stmt].push_back(loop_var);
+      builder->CreateStore(get_arg(2), loop_var);
+      stmt->body->accept(this);
+
+      body = guard.body;
+    }
+
+    llvm::Value *epilogue = create_xlogue(stmt->tls_epilogue);
+
+    auto [begin, end] = get_range_for_bounds(stmt);
+
+    call("cpu_parallel_range_for", get_arg(0),
+         tlctx->get_constant(stmt->num_cpu_threads), begin, end,
+         tlctx->get_constant(step), tlctx->get_constant(stmt->block_dim),
+         tls_prologue, body, epilogue, tlctx->get_constant(stmt->tls_size));
+  }
+
+  void create_offload_mesh_for(OffloadedStmt *stmt) override {
+    auto *tls_prologue = create_mesh_xlogue(stmt->tls_prologue);
+
+    llvm::Function *body;
+    {
+      auto guard = get_function_creation_guard(
+          {llvm::PointerType::get(get_runtime_type("RuntimeContext"), 0),
+           llvm::PointerType::get(*llvm_context, 0),
+           tlctx->get_data_type<int>()});
+
+      for (int i = 0; i < stmt->mesh_prologue->size(); i++) {
+        auto &s = stmt->mesh_prologue->statements[i];
+        s->accept(this);
+      }
+
+      if (stmt->bls_prologue) {
+        stmt->bls_prologue->accept(this);
+      }
+
+      auto loop_test_bb =
+          llvm::BasicBlock::Create(*llvm_context, "loop_test", func);
+      auto loop_body_bb =
+          llvm::BasicBlock::Create(*llvm_context, "loop_body", func);
+      auto func_exit =
+          llvm::BasicBlock::Create(*llvm_context, "func_exit", func);
+      auto loop_index =
+          create_entry_block_alloca(llvm::Type::getInt32Ty(*llvm_context));
+      builder->CreateStore(tlctx->get_constant(0), loop_index);
+      builder->CreateBr(loop_test_bb);
+
+      {
+        builder->SetInsertPoint(loop_test_bb);
+        auto *loop_index_load =
+            builder->CreateLoad(builder->getInt32Ty(), loop_index);
+        auto cond = builder->CreateICmp(
+            llvm::CmpInst::Predicate::ICMP_SLT, loop_index_load,
+            llvm_val[stmt->owned_num_local.find(stmt->major_from_type)
+                         ->second]);
+        builder->CreateCondBr(cond, loop_body_bb, func_exit);
+      }
+
+      {
+        builder->SetInsertPoint(loop_body_bb);
+        loop_vars_llvm[stmt].push_back(loop_index);
+        for (int i = 0; i < stmt->body->size(); i++) {
+          auto &s = stmt->body->statements[i];
+          s->accept(this);
+        }
+        auto *loop_index_load =
+            builder->CreateLoad(builder->getInt32Ty(), loop_index);
+        builder->CreateStore(
+            builder->CreateAdd(loop_index_load, tlctx->get_constant(1)),
+            loop_index);
+        builder->CreateBr(loop_test_bb);
+        builder->SetInsertPoint(func_exit);
+      }
+
+      if (stmt->bls_epilogue) {
+        stmt->bls_epilogue->accept(this);
+      }
+
+      body = guard.body;
+    }
+
+    llvm::Value *epilogue = create_mesh_xlogue(stmt->tls_epilogue);
+
+    call("cpu_parallel_mesh_for", get_arg(0),
+         tlctx->get_constant(stmt->num_cpu_threads),
+         tlctx->get_constant(stmt->mesh->num_patches),
+         tlctx->get_constant(stmt->block_dim), tls_prologue, body, epilogue,
+         tlctx->get_constant(stmt->tls_size));
+  }
+
+  void create_bls_buffer(OffloadedStmt *stmt) {
+    auto type = llvm::ArrayType::get(llvm::Type::getInt8Ty(*llvm_context),
+                                     stmt->bls_size);
+    bls_buffer = new llvm::GlobalVariable(
+        *module, type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "bls_buffer", nullptr, llvm::GlobalVariable::LocalExecTLSModel, 0);
+    /* module->getOrInsertGlobal("bls_buffer", type);
+    bls_buffer = module->getNamedGlobal("bls_buffer");
+    bls_buffer->setAlignment(llvm::MaybeAlign(8));*/ //
+
+    // initialize the variable with an undef value to ensure it is added to the
+    // symbol table
+    bls_buffer->setInitializer(llvm::UndefValue::get(type));
+  }
+
+  void visit(OffloadedStmt *stmt) override {
+    TI_ASSERT(current_offload == nullptr);
+    current_offload = stmt;
+    if (stmt->bls_size > 0)
+      create_bls_buffer(stmt);
+    using Type = OffloadedStmt::TaskType;
+    auto offloaded_task_name = init_offloaded_task_function(stmt);
+    if (compile_config.kernel_profiler && arch_is_cpu(compile_config.arch)) {
+      call("LLVMRuntime_profiler_start", get_runtime(),
+           builder->CreateGlobalStringPtr(offloaded_task_name));
+    }
+    if (stmt->task_type == Type::serial) {
+      stmt->body->accept(this);
+    } else if (stmt->task_type == Type::range_for) {
+      create_offload_range_for(stmt);
+    } else if (stmt->task_type == Type::mesh_for) {
+      create_offload_mesh_for(stmt);
+    } else if (stmt->task_type == Type::struct_for) {
+      stmt->block_dim = std::min(stmt->snode->parent->max_num_elements(),
+                                 (int64)stmt->block_dim);
+      create_offload_struct_for(stmt);
+    } else if (stmt->task_type == Type::listgen) {
+      emit_list_gen(stmt);
+    } else if (stmt->task_type == Type::gc) {
+      emit_gc(stmt);
+    } else {
+      TI_NOT_IMPLEMENTED
+    }
+    if (compile_config.kernel_profiler && arch_is_cpu(compile_config.arch)) {
+      llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+      builder->SetInsertPoint(final_block);
+      call("LLVMRuntime_profiler_stop", get_runtime());
+    }
+    finalize_offloaded_task_function();
+    offloaded_tasks.push_back(*current_task);
+    current_task = nullptr;
+    current_offload = nullptr;
+  }
+
+  void visit(ExternalFuncCallStmt *stmt) override {
+    if (stmt->type == ExternalFuncCallStmt::BITCODE) {
+      TaskCodeGenLLVM::visit_call_bitcode(stmt);
+    } else if (stmt->type == ExternalFuncCallStmt::SHARED_OBJECT) {
+      TaskCodeGenLLVM::visit_call_shared_object(stmt);
+    } else {
+      TI_NOT_IMPLEMENTED
+    }
+  }
+
+ private:
+  std::tuple<llvm::Value *, llvm::Value *> get_spmd_info() override {
+    auto thread_idx = tlctx->get_constant(0);
+    auto block_dim = tlctx->get_constant(1);
+    return std::make_tuple(thread_idx, block_dim);
+  }
+};
+
+static llvm::Triple get_host_target_triple() {
+  auto expected_jtmb = llvm::orc::JITTargetMachineBuilder::detectHost();
+  if (!expected_jtmb) {
+    TI_ERROR("LLVM TargetMachineBuilder has failed.");
+  }
+  return expected_jtmb->getTargetTriple();
+}
+}  // namespace
+
+#ifdef TI_WITH_LLVM
+LLVMCompiledTask KernelCodeGenCPU::compile_task(
+    int task_codegen_id,
+    const CompileConfig &config,
+    std::unique_ptr<llvm::Module> &&module,
+    IRNode *block) {
+  TaskCodeGenCPU gen(task_codegen_id, config, get_taichi_llvm_context(), kernel,
+                     block);
+  return gen.run_compilation();
+}
+
+void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
+  TI_AUTO_PROF
+  const auto &compile_config = get_compile_config();
+  auto triple = get_host_target_triple();
+
+  std::string err_str;
+  const llvm::Target *target =
+      llvm::TargetRegistry::lookupTarget(triple, err_str);
+  TI_ERROR_UNLESS(target, err_str);
+
+  llvm::TargetOptions options;
+  if (compile_config.fast_math) {
+    options.AllowFPOpFusion = llvm::FPOpFusion::Fast;
+    options.NoSignedZerosFPMath = 1;
+    options.NoTrappingFPMath = 1;
+    options.NoInfsFPMath = 1;
+    options.NoNaNsFPMath = 1;
+  } else {
+    options.AllowFPOpFusion = llvm::FPOpFusion::Strict;
+    options.NoSignedZerosFPMath = 0;
+    options.NoTrappingFPMath = 0;
+    options.NoInfsFPMath = 0;
+    options.NoNaNsFPMath = 0;
+  }
+
+  options.HonorSignDependentRoundingFPMathOption = false;
+  options.NoZerosInBSS = false;
+  options.GuaranteedTailCallOpt = false;
+
+#if LLVM_VERSION_MAJOR >= 18
+  const auto opt_level = llvm::CodeGenOptLevel::Aggressive;
+#else
+  const auto opt_level = llvm::CodeGenOpt::Aggressive;
+#endif
+  llvm::StringRef mcpu = llvm::sys::getHostCPUName();
+  std::unique_ptr<llvm::TargetMachine> target_machine(
+      target->createTargetMachine(triple, mcpu.str(), "", options,
+                                  llvm::Reloc::PIC_, llvm::CodeModel::Small,
+                                  opt_level));
+  TI_ERROR_UNLESS(target_machine.get(), "Could not allocate target machine!");
+
+  module->setTargetTriple(triple);
+  module->setDataLayout(target_machine->createDataLayout());
+
+  // Create the new analysis manager
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+
+  // Create the new pass builder
+  llvm::PipelineTuningOptions PTO;
+  PTO.LoopInterleaving = true;
+  PTO.LoopVectorization = true;
+  PTO.SLPVectorization = true;
+  PTO.LoopUnrolling = true;
+  PTO.ForgetAllSCEVInLoopUnroll = true;
+
+  llvm::PassBuilder PB(target_machine.get(), PTO);
+
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  target_machine->registerPassBuilderCallbacks(PB);
+
+  llvm::ModulePassManager MPM =
+      PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+
+  {
+    TI_PROFILER("llvm_module_pass");
+    MPM.run(*module, MAM);
+  }
+
+  if (llvm::verifyModule(*module, &llvm::errs())) {
+    module->print(llvm::errs(), nullptr);
+    TI_ERROR("LLVM Module broken");
+  }
+
+  if (compile_config.print_kernel_asm) {
+    llvm::SmallString<8> outstr;
+    llvm::raw_svector_ostream ostream(outstr);
+    ostream.SetUnbuffered();
+
+    llvm::legacy::PassManager LPM;
+    LPM.add(llvm::createTargetTransformInfoWrapperPass(
+        target_machine->getTargetIRAnalysis()));
+
+    // Override default to generate verbose assembly.
+    target_machine->Options.MCOptions.AsmVerbose = true;
+
+#if LLVM_VERSION_MAJOR >= 18
+    const auto file_type = llvm::CodeGenFileType::AssemblyFile;
+#else
+    const auto file_type = llvm::CGFT_AssemblyFile;
+#endif
+    bool fail =
+        target_machine->addPassesToEmitFile(LPM, ostream, nullptr, file_type);
+    TI_ERROR_IF(fail, "Failed to setup the CPU assembly writer");
+    LPM.run(*module);
+
+    static FileSequenceWriter writer(
+        "taichi_kernel_cpu_llvm_ir_optimized_asm_{:04d}.s",
+        "optimized assembly code (CPU)");
+    std::string buffer(outstr.begin(), outstr.end());
+    writer.write(buffer);
+  }
+
+  if (compile_config.print_kernel_llvm_ir_optimized) {
+    if (false) {
+      TI_INFO("Functions with > 100 instructions in optimized LLVM IR:");
+      TaichiLLVMContext::print_huge_functions(module);
+    }
+
+    static FileSequenceWriter writer(
+        "taichi_kernel_cpu_llvm_ir_optimized_{:04d}.ll",
+        "optimized LLVM IR (CPU)");
+    writer.write(module);
+  }
+}
+#endif  // TI_WITH_LLVM
+}  // namespace taichi::lang

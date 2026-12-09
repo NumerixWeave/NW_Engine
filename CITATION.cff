@@ -1,0 +1,46 @@
+cff-version: 1.2.0
+message: "If you use this fork, please cite the exact tag or commit used. Also cite the upstream Taichi paper when discussing the language or compiler."
+title: NW Engine
+type: software
+authors:
+  - family-names: Osovski
+    given-names: Shmuel
+    email: shmuliko@technion.ac.il
+    affiliation: "CEµM² Lab (Computational and Experimental Micromechanics of Materials), Faculty of Mechanical Engineering, Technion - Israel Institute of Technology"
+    orcid: "https://orcid.org/0000-0001-8699-7486"
+repository-code: https://github.com/NumerixWeave/NW_Engine
+license: Apache-2.0
+version: 0.1.0
+date-released: 2026-12-09
+abstract: "A Taichi runtime fork for NumerixWeave, with an initial focus on Linux ARM64 and native CUDA sm_121 on NVIDIA GB10."
+keywords:
+  - Taichi
+  - CUDA
+  - Linux ARM64
+  - NVIDIA GB10
+references:
+  - type: article
+    title: "Taichi: A Language for High-Performance Computation on Spatially Sparse Data Structures"
+    authors:
+      - family-names: Hu
+        given-names: Yuanming
+      - family-names: Li
+        given-names: Tzu-Mao
+      - family-names: Anderson
+        given-names: Luke
+      - family-names: Ragan-Kelley
+        given-names: Jonathan
+      - family-names: Durand
+        given-names: Frédo
+    journal: ACM Transactions on Graphics
+    volume: 38
+    issue: 6
+    year: 2019
+    doi: 10.1145/3355089.3356506
+  - type: software
+    title: Taichi
+    authors:
+      - name: "Taichi developers"
+    repository-code: https://github.com/taichi-dev/taichi
+    license: Apache-2.0
+    notes: "NW Engine starts from upstream revision 93c190f603b676ec1f8871e4f46cf5d5be89548e and includes the changes of Taichi v1.7.4 (b4b956fdaa67fd3e198527fd607053ecb9bf4aa2)."

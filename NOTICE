@@ -1,0 +1,27 @@
+NW Engine
+=========
+
+This software is derived from Taichi (https://github.com/taichi-dev/taichi).
+The Taichi source and the fork's changes are distributed under the Apache
+License, Version 2.0. The full license is included in LICENSE. Original
+copyright and license notices remain with their respective files.
+
+Modifications copyright 2026 Shmuel Osovski.
+
+The LLVM 22 adaptation draws on work by Hugh Perkins and Quadrants
+contributors: https://github.com/Genesis-Embodied-AI/quadrants/pull/394
+(revision 2486ff548b60ca21b48af1f15dfaec3f08665ffb). See
+PROVENANCE.md for the upstream revisions and scope of the changes.
+
+The whole-kernel CSE changes draw on Quadrants pull request 577 by Alexis
+Duburcq (https://github.com/Genesis-Embodied-AI/quadrants/pull/577) and
+Quadrants pull request 1013 by Zhaofeng Luo and Hugh Perkins
+(https://github.com/Genesis-Embodied-AI/quadrants/pull/1013).
+
+Third-party source retains its own notices and terms. For example, the
+miniz notices are in taichi/common/miniz.c and taichi/common/miniz.h, and
+the Base64 implementation notice is in taichi/util/base64.h. The source
+dependencies named in .gitmodules are pinned to exact commits, with license
+texts and notices in their respective repositories. This notice does not
+replace those texts or describe which components ship in a particular
+binary distribution.

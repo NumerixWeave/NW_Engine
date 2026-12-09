@@ -1,0 +1,15 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+# Python packages that `python setup.py bdist_wheel` needs (see BUILD.md).
+# CMake and the compilers come from the system.
+# Install: python -m pip install -r requirements_dev.txt
+# Check:   python misc/check_env.py --for build
+# setup.py imports setuptools and distutils; on Python 3.12, which has no
+# distutils, setuptools 60 and later provides it.
+setuptools>=60
+wheel
+scikit-build
+# cmake/PythonNumpyPybind11.cmake runs `python -m pybind11` and reads the
+# numpy include directory.
+pybind11
+numpy
+ninja; platform_system != 'Windows'
