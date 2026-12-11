@@ -1,0 +1,127 @@
+# Publishes the wheels of an existing GitHub release of this repository to
+# PyPI as `nw-engine`, by Trusted Publishing (OpenID Connect, no API token).
+#
+# It runs only when started by hand with the release tag (for example
+# `v0.1.1`). It builds nothing: job `fetch` downloads the release assets,
+# checks them against the release's SHA256SUMS, checks that the wheel set is
+# exactly the one SHA256SUMS lists and that every wheel carries the tag's
+# version, runs `twine check --strict`, and hands the wheels to job `publish`
+# as an artifact. Job `publish` uploads them to PyPI. A version already on
+# PyPI makes the upload fail.
+#
+# Outside this file it needs:
+# - on PyPI, a trusted publisher (or a pending one) for the project
+#   `nw-engine` naming owner `NumerixWeave`, repository `NW_Engine`, workflow
+#   `pypi-publish.yml` and environment `pypi`;
+# - in this repository, the environment `pypi`, with the maintainer as
+#   required reviewer and a deployment rule that admits the branch the run is
+#   started from (`main`). The `publish` job waits for that review.
+#
+# Every action is pinned to a full commit SHA, with its release in a comment.
+
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag whose wheels are published, for example v0.1.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-publish
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    name: Fetch and check the release wheels
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.a-z0-9]*)$ ]]; then
+            echo "::error::tag must look like v1.2.3, got: $TAG"
+            exit 1
+          fi
+
+      - name: Download the release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
+          ls -l dist
+
+      - name: Verify checksums and the wheel set
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          test -f SHA256SUMS || { echo "::error::SHA256SUMS missing from release $TAG"; exit 1; }
+          sha256sum -c SHA256SUMS
+
+          version="${TAG#v}"
+          # File names listed in SHA256SUMS ("<hash>  <name>" or "<hash> *<name>").
+          awk '{ name = $2; sub(/^\*/, "", name); print name }' SHA256SUMS \
+            | grep '\.whl$' | sort > listed.txt
+          find . -maxdepth 1 -name '*.whl' -printf '%f\n' | sort > present.txt
+          if [[ ! -s listed.txt ]]; then
+            echo "::error::SHA256SUMS lists no wheel"; exit 1
+          fi
+          if ! diff -u listed.txt present.txt; then
+            echo "::error::wheels present differ from the wheels listed in SHA256SUMS"; exit 1
+          fi
+
+          # Wheel file name: <name>-<version>-<python>-<abi>-<platform>.whl
+          while read -r wheel; do
+            wheel_version="$(echo "$wheel" | cut -d- -f2)"
+            if [[ "$wheel_version" != "$version" ]]; then
+              echo "::error::$wheel has version $wheel_version, tag says $version"; exit 1
+            fi
+          done < listed.txt
+          rm listed.txt present.txt
+
+      - name: Check the wheel metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user twine
+          python3 -m twine check --strict dist/*.whl
+
+      - name: Keep the wheels for the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wheels
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Upload to PyPI
+    needs: fetch
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/nw-engine/
+    permissions:
+      id-token: write
+    steps:
+      - name: Get the checked wheels
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wheels
+          path: dist
+
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
