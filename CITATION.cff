@@ -12,6 +12,13 @@ repository-code: https://github.com/NumerixWeave/NW_Engine
 license: Apache-2.0
 version: 0.1.0
 date-released: 2026-12-09
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.25100480
+    description: "All versions of NW Engine on Zenodo"
+  - type: doi
+    value: 10.5281/zenodo.25100481
+    description: "NW Engine release 0.1.0 on Zenodo"
 abstract: "A Taichi runtime fork for NumerixWeave, with an initial focus on Linux ARM64 and native CUDA sm_121 on NVIDIA GB10."
 keywords:
   - Taichi

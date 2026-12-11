@@ -45,9 +45,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
 
@@ -263,7 +260,8 @@ setup(
         "Changelog": "https://github.com/NumerixWeave/NW_Engine/blob/main/CHANGELOG.md",
         "Upstream Taichi": "https://github.com/taichi-dev/taichi",
     },
-    python_requires=">=3.9,<4.0",
+    # Wheels are built and tested for CPython 3.12 only.
+    python_requires=">=3.12",
     install_requires=[
         "numpy",
         "colorama",

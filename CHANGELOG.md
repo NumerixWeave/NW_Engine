@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The wheels are on PyPI as `nw-engine` (`pip install nw-engine`), as well as
+  on the GitHub release of their tag.
+- The wheel metadata requires Python 3.12 or newer and lists CPython 3.12 as
+  its only Python classifier. The metadata of 0.1.0 said Python 3.9 or newer,
+  although only CPython 3.12 wheels exist.
+- Release 0.1.0 is archived on Zenodo: version DOI 10.5281/zenodo.25100481,
+  DOI for all versions 10.5281/zenodo.25100480.
+
 ## 0.1.0 (2026-12-09)
 
 ### Added
