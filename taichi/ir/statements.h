@@ -510,6 +510,15 @@ class MatrixPtrStmt : public Stmt {
   Stmt *origin{nullptr};
   Stmt *offset{nullptr};
 
+  // For a component of a matrix field with a run-time index: the places of all
+  // components. |origin| names only the first one, and in SOA layout the
+  // others have other parents. Empty if the pointer is built any other way.
+  // Not a registered field: clones copy it, and two pointers with the same
+  // origin and offset reach the same places, so comparing statements does not
+  // need it. The offline-cache key is made from the AST, which has no such
+  // statement.
+  std::vector<SNode *> component_snodes;
+
   MatrixPtrStmt(Stmt *, Stmt *, const DebugInfo & = DebugInfo());
 
   /* TODO(zhanlue/yi): Unify semantics of offset in MatrixPtrStmt
@@ -1132,7 +1141,9 @@ class MeshForStmt : public Stmt {
 /**
  * Call an inline Taichi function.
  */
-class FuncCallStmt : public Stmt, public ir_traits::Store {
+class FuncCallStmt : public Stmt,
+                     public ir_traits::Store,
+                     public ir_traits::Load {
  public:
   Function *func;
   std::vector<Stmt *> args;
@@ -1144,12 +1155,16 @@ class FuncCallStmt : public Stmt, public ir_traits::Store {
     return global_side_effect;
   }
 
-  // IR Trait: Store
+  // IR Trait: Store. The function may leave any of them unchanged.
   stmt_refs get_store_destination() const override;
 
   Stmt *get_store_data() const override {
     return nullptr;
   }
+
+  // IR Trait: Load. The variables passed by reference, the ndarrays and the
+  // fields that the function may read.
+  stmt_refs get_load_pointers() const override;
 
   TI_STMT_DEF_FIELDS(ret_type, func, args);
   TI_DEFINE_ACCEPT_AND_CLONE
@@ -1417,6 +1432,13 @@ class OffloadedStmt : public Stmt {
   bool const_end{false};
   int32 begin_value{0};
   int32 end_value{0};
+  // Range-for only: the position in the kernel's argument struct of the i32
+  // that a run-time bound is equal to, i.e. the id of a scalar argument, or
+  // {array argument id..., SHAPE_POS_IN_NDARRAY, axis} for an array shape.
+  // Empty if the bound is constant or is not such a value. The task itself
+  // reads its run-time bounds from |begin_offset| and |end_offset|.
+  std::vector<int> begin_arg_index;
+  std::vector<int> end_arg_index;
   int grid_dim{1};
   int block_dim{1};
   bool reversed{false};
@@ -1697,10 +1719,11 @@ class InternalFuncStmt : public Stmt {
 
 /**
  * A native tensor operation of ti.nw (nw::TensorOp). Operands are pointers to
- * local variables (AllocaStmt): the statement reads every |inputs| variable
+ * local variables (AllocaStmt), or to global temporaries after offloading if a
+ * later task reads the variable. The statement reads every |inputs| variable
  * and overwrites every element of every |outputs| variable, and touches no
  * other memory. Outputs never alias inputs or each other. The arithmetic is
- * in the native body nw_<op>_<f32|f64> of the LLVM runtime module, so the
+ * in the native body nw_<op>_<f32|f64> of runtime_nw_<arch>.bc, so the
  * caller's IR holds one statement instead of the expanded body. The operand
  * variables are kept as whole tensors through scalarization, because the
  * native body receives their addresses.

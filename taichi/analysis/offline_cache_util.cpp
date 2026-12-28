@@ -74,14 +74,17 @@ static std::vector<std::uint8_t> get_offline_cache_key_of_compile_config(
 #if defined(TI_WITH_CUDA)
   // A cached CUDA kernel holds code generated for one emitted target (the
   // runtime and library choices depend on it), so it must not be reused for
-  // another. A CUDA program has created the context by now; the key is never
-  // the place to create one.
+  // another. Its cached PTX also depends on the optimisation pipeline's
+  // switches (TI_NW_CUDA_LOOP_UNROLL, TI_NW_CUDA_SLP), so they are in the key
+  // too. A CUDA program has created the context by now; the key is never the
+  // place to create one.
   if (config.arch == Arch::cuda) {
     auto *context = CUDAContext::get_instance_if_created();
     TI_ASSERT_INFO(context != nullptr,
                    "The CUDA context must exist before a CUDA kernel key is "
                    "made.");
     serializer(context->get_mcpu());
+    serializer(context->pipeline_key());
     serializer(config.max_block_dim);
     serializer(config.cuda_listgen_grid_dim);
     serializer(config.quant_opt_store_fusion);
@@ -192,6 +195,10 @@ std::string get_hashed_offline_cache_key_of_snode(const SNode *snode) {
   return picosha2::get_hash_hex_string(hasher);
 }
 
+bool compiled_code_quotes_source(const CompileConfig &config) {
+  return config.debug || config.check_out_of_bound;
+}
+
 std::string get_hashed_offline_cache_key(const CompileConfig &config,
                                          const DeviceCapabilityConfig &caps,
                                          Kernel *kernel) {
@@ -205,7 +212,7 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
     TI_PROFILER("offline_cache_key_serialize_ast");
     std::ostringstream oss;
     kernel->cuda_ptx_safe =
-        gen_offline_cache_key(kernel->ir.get(), &oss, config.arch);
+        gen_offline_cache_key(kernel->ir.get(), &oss, config);
     if (config.arch == Arch::cuda && kernel->cuda_ptx_safe) {
       for (const auto &param : kernel->parameter_list)
         if (contains_quant_type(param.get_dtype()))
@@ -228,6 +235,9 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
   hasher.process(kernel_rets_string.begin(), kernel_rets_string.end());
   hasher.process(kernel_body_string.begin(), kernel_body_string.end());
   hasher.process(autodiff_mode.begin(), autodiff_mode.end());
+  if (compiled_code_quotes_source(config)) {
+    hasher.process(kernel->name.begin(), kernel->name.end());
+  }
   hasher.finish();
 
   auto res = picosha2::get_hash_hex_string(hasher);

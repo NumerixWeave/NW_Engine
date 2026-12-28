@@ -254,6 +254,20 @@ void UnaryOpExpression::type_check(const CompileConfig *config) {
                     operand_primitive_type->to_string()));
   }
 
+  // A u1 has the size of a u8 in memory, but it is one bit in LLVM.
+  if (type == UnaryOpType::cast_bits &&
+      (!cast_type->is<PrimitiveType>() ||
+       data_type_size(operand_primitive_type) != data_type_size(cast_type) ||
+       operand_primitive_type->is_primitive(PrimitiveTypeID::u1) !=
+           cast_type->is_primitive(PrimitiveTypeID::u1))) {
+    ErrorEmitter(
+        TaichiTypeError(), this,
+        fmt::format("'bit_cast' requires types of the same size, however '{}' "
+                    "is cast to '{}'",
+                    operand_primitive_type->to_string(),
+                    cast_type->to_string()));
+  }
+
   if (type == UnaryOpType::logic_not) {
     ret_primitive_type = PrimitiveType::u1;
   }

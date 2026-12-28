@@ -100,7 +100,13 @@ def _require_cuda():
 def _run(script, args, target=None, cwd=None):
     env = dict(os.environ)
     # TI_ARCH would override the arch= argument of ti.init.
-    for name in ("TI_NW_CUDA_TARGET", "TI_OFFLINE_CACHE_FILE_PATH", "TI_ARCH"):
+    for name in (
+        "TI_NW_CUDA_TARGET",
+        "TI_NW_CUDA_LOOP_UNROLL",
+        "TI_NW_CUDA_SLP",
+        "TI_OFFLINE_CACHE_FILE_PATH",
+        "TI_ARCH",
+    ):
         env.pop(name, None)
     if target is not None:
         env["TI_NW_CUDA_TARGET"] = target

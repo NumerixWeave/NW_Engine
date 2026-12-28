@@ -487,15 +487,21 @@ _CHOLESKY_PTX_SCRIPT = textwrap.dedent(
 @pytest.mark.parametrize("n", [3, 6])
 def test_cuda_cholesky_ptx_unrolled_and_linked(dtype, n, tmp_path):
     """On CUDA the default policy inlines both bodies. For n = 3 and 6 they
-    must be fully unrolled (the CUDA pipeline unrolls only loops marked for
-    it; a rolled body keeps L in local memory) and their square roots must
-    resolve to libdevice, not to an external C library function."""
+    must be fully unrolled (their loops are marked for it; a rolled body
+    keeps L in local memory) and their square roots must resolve to
+    libdevice, not to an external C library function."""
     if ti.cuda not in test_utils.expected_archs():
         pytest.skip("CUDA not available")
     script = tmp_path / "cholesky_ptx.py"
     script.write_text(_CHOLESKY_PTX_SCRIPT)
     env = dict(os.environ)
-    for name in ("TI_NW_CUDA_TARGET", "TI_OFFLINE_CACHE_FILE_PATH", "TI_ARCH"):
+    for name in (
+        "TI_NW_CUDA_TARGET",
+        "TI_NW_CUDA_LOOP_UNROLL",
+        "TI_NW_CUDA_SLP",
+        "TI_OFFLINE_CACHE_FILE_PATH",
+        "TI_ARCH",
+    ):
         env.pop(name, None)
     result = subprocess.run(
         [sys.executable, str(script), dtype, str(n)],
@@ -601,6 +607,15 @@ def _check_boundary_and_nonfinite(dtype):
     # The second reduced diagonal is A[1,1] - 1 exactly.
     good = np.array([[4, 2, 1], [2, 3, 1], [1, 1, 4]], dt)
     check(good, 1, solvers.STATUS_OK)
+    info = np.finfo(dt)
+    large = np.eye(3, dtype=dt) * dt(2.0 ** (info.maxexp - 1))
+    large[2, 0] = large[0, 2] = info.smallest_subnormal
+    check(large, 0, solvers.STATUS_OK)
+    for i, j in np.ndindex(good.shape):
+        for value in (np.nan, np.inf, -np.inf):
+            bad = good.copy()
+            bad[i, j] = value
+            check(bad, 0, solvers.STATUS_NONFINITE if i >= j else solvers.STATUS_OK)
     for value in (float("nan"), float("inf")):
         assert literal(value) == solvers.STATUS_NONFINITE
     check(good, 2, solvers.STATUS_NOT_SPD)

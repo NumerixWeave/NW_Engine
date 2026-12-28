@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
 
 #include "taichi/common/core.h"
@@ -552,6 +554,8 @@ class TypedConstant {
 
   /*
     Note: Float16 is represented by "float32 value" + "dt = PrimitiveType::f16".
+    Every constructor clears value_bits before it sets the member of its type,
+    so the bytes outside that member are zero.
   */
   union {
     uint64 value_bits;
@@ -569,51 +573,61 @@ class TypedConstant {
   };
 
  public:
-  TypedConstant() : dt(PrimitiveType::unknown) {
+  TypedConstant() : dt(PrimitiveType::unknown), value_bits(0) {
   }
 
-  explicit TypedConstant(DataType dt) : dt(dt) {
+  explicit TypedConstant(DataType dt) : dt(dt), value_bits(0) {
     TI_ASSERT_INFO(dt->is<PrimitiveType>(),
                    "TypedConstant can only be PrimitiveType, got {}",
                    dt->to_string());
-    value_bits = 0;
   }
 
-  explicit TypedConstant(int32 x) : dt(PrimitiveType::i32), val_i32(x) {
+  explicit TypedConstant(int32 x) : dt(PrimitiveType::i32), value_bits(0) {
+    val_i32 = x;
   }
 
-  explicit TypedConstant(float32 x) : dt(PrimitiveType::f32), val_f32(x) {
+  explicit TypedConstant(float32 x) : dt(PrimitiveType::f32), value_bits(0) {
+    val_f32 = x;
   }
 
-  explicit TypedConstant(int64 x) : dt(PrimitiveType::i64), val_i64(x) {
+  explicit TypedConstant(int64 x) : dt(PrimitiveType::i64), value_bits(0) {
+    val_i64 = x;
   }
 
-  explicit TypedConstant(float64 x) : dt(PrimitiveType::f64), val_f64(x) {
+  explicit TypedConstant(float64 x) : dt(PrimitiveType::f64), value_bits(0) {
+    val_f64 = x;
   }
 
-  explicit TypedConstant(int8 x) : dt(PrimitiveType::i8), val_i8(x) {
+  explicit TypedConstant(int8 x) : dt(PrimitiveType::i8), value_bits(0) {
+    val_i8 = x;
   }
 
-  explicit TypedConstant(int16 x) : dt(PrimitiveType::i16), val_i16(x) {
+  explicit TypedConstant(int16 x) : dt(PrimitiveType::i16), value_bits(0) {
+    val_i16 = x;
   }
 
-  explicit TypedConstant(uint1 x) : dt(PrimitiveType::u1), val_u1(x) {
+  explicit TypedConstant(uint1 x) : dt(PrimitiveType::u1), value_bits(0) {
+    val_u1 = x;
   }
 
-  explicit TypedConstant(uint8 x) : dt(PrimitiveType::u8), val_u8(x) {
+  explicit TypedConstant(uint8 x) : dt(PrimitiveType::u8), value_bits(0) {
+    val_u8 = x;
   }
 
-  explicit TypedConstant(uint16 x) : dt(PrimitiveType::u16), val_u16(x) {
+  explicit TypedConstant(uint16 x) : dt(PrimitiveType::u16), value_bits(0) {
+    val_u16 = x;
   }
 
-  explicit TypedConstant(uint32 x) : dt(PrimitiveType::u32), val_u32(x) {
+  explicit TypedConstant(uint32 x) : dt(PrimitiveType::u32), value_bits(0) {
+    val_u32 = x;
   }
 
-  explicit TypedConstant(uint64 x) : dt(PrimitiveType::u64), val_u64(x) {
+  explicit TypedConstant(uint64 x) : dt(PrimitiveType::u64), value_bits(0) {
+    val_u64 = x;
   }
 
   template <typename T>
-  TypedConstant(DataType dt, const T &value) : dt(dt) {
+  TypedConstant(DataType dt, const T &value) : dt(dt), value_bits(0) {
     // TODO: loud failure on pointers
     dt.set_is_pointer(false);
     if (dt->is_primitive(PrimitiveTypeID::f32)) {

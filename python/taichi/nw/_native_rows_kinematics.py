@@ -1,0 +1,203 @@
+# Copyright 2026 Shmuel Osovski. Licensed under the Apache License,
+# Version 2.0; see LICENSE.
+"""Generated operations of ``ti.nw.kinematics``: one row each (keys in ``_native_table``)."""
+
+ROWS = (
+    {
+        "name": "pk1_to_pk2_pullback",
+        "function": "taichi.nw._tensor_pullback:pk1_to_pk2_pullback",
+        "inputs": (("P", "f3x3", "normal"), ("dPdF", "f9x9", "normal"), ("F", "f3x3", "near_identity")),
+        "static": (),
+        "outputs": (("S", "f3x3"), ("dSdE", "f9x9"), ("status", "i")),
+        "fast_bound": 256,
+        "filled": (),
+        "fixture": ("kinematics", {"P": "P", "dPdF": "A", "F": "F"}, {"S": "S", "dSdE": "K"}),
+    },
+    {
+        "name": "hw_pk1_jvp",
+        "function": "taichi.nw._kin_hw:hw_pk1_jvp_form",
+        "inputs": (
+            ("dF", "f3x3", "normal"),
+            ("Finv", "f3x3", "near_identity"),
+            ("J", "f", "normal"),
+            ("H", "f3x3", "normal"),
+            ("R", "f3x3", "near_identity"),
+            ("Ainv", "f3x3", "near_identity"),
+            ("B", "f3x3", "near_identity"),
+            ("carried", "f3x3", "normal"),
+            ("eigen", "f3x3", "normal"),
+            ("end", "f3x3", "normal"),
+            ("U", "f6x6", "normal"),
+            ("V", "f6x6", "normal"),
+        ),
+        "static": (),
+        "outputs": (("P", "f3x3"), ("dP", "f3x3")),
+        "fast_bound": 256,
+        "filled": (),
+        "fixture": (
+            "kinematics_steps",
+            {"dF": "G", "Finv": "Finv", "J": "J", "H": "H", "R": "R", "Ainv": "Ainv", "B": "B", "carried": "carried",
+             "eigen": "eigen", "end": "end", "U": "U", "V": "C"},
+            {"P": "pk1", "dP": "jvp"},
+        ),
+    },
+    {
+        "name": "hw_pk1_tangent",
+        "function": "taichi.nw._kin_tangent:hw_pk1_tangent_form",
+        "inputs": (
+            ("Finv", "f3x3", "near_identity"),
+            ("J", "f", "normal"),
+            ("H", "f3x3", "normal"),
+            ("R", "f3x3", "near_identity"),
+            ("Ainv", "f3x3", "near_identity"),
+            ("B", "f3x3", "near_identity"),
+            ("carried", "f3x3", "normal"),
+            ("eigen", "f3x3", "normal"),
+            ("end", "f3x3", "normal"),
+            ("U", "f6x6", "normal"),
+            ("V", "f6x6", "normal"),
+        ),
+        "static": (),
+        "outputs": (("P", "f3x3"), ("dPdF", "f9x9")),
+        "fast_bound": 256,
+        "filled": (),
+        "fixture": (
+            "kinematics_steps",
+            {"Finv": "Finv", "J": "J", "H": "H", "R": "R", "Ainv": "Ainv", "B": "B", "carried": "carried",
+             "eigen": "eigen", "end": "end", "U": "U", "V": "C"},
+            {"P": "pk1", "dPdF": "dPdF"},
+        ),
+    },
+    {
+        "name": "spatial_to_pk2",
+        "function": "taichi.nw._kin_pullback:stress_pullback",
+        "inputs": (
+            ("sigma", "f3x3", "normal"),
+            ("F", "f3x3", "near_identity"),
+        ),
+        "static": (),
+        "outputs": (("S", "f3x3"), ("B", "f3x3"), ("J", "f"), ("status", "i")),
+        "fast_bound": 256,
+        "filled": ("B",),
+        "fixture": ("kinematics_steps", {"sigma": "sigma", "F": "F"}, {"S": "S", "B": "Finv", "J": "J"}),
+    },
+    {
+        "name": "spatial_pullback_tangent",
+        "function": "taichi.nw._kin_pullback:loaded_tangent",
+        "inputs": (
+            ("sigma", "f3x3", "normal"),
+            ("J", "f", "normal"),
+            ("C", "f6x6", "normal"),
+        ),
+        "static": (),
+        "fixed": (("symmetric", False),),
+        "outputs": (("loaded", "f6x6"),),
+        "fast_bound": 256,
+        "filled": (),
+        "fixture": (
+            "kinematics_steps",
+            {"sigma": "sigma", "J": "J", "C": "C"},
+            {"loaded": "loaded"},
+        ),
+    },
+    {
+        "name": "spatial_pullback_tangent_symmetric",
+        "function": "taichi.nw._kin_pullback:loaded_tangent",
+        "inputs": (
+            ("sigma", "f3x3", "normal"),
+            ("J", "f", "normal"),
+            ("C", "f6x6", "normal"),
+        ),
+        "static": (),
+        "fixed": (("symmetric", True),),
+        "outputs": (("loaded", "f6x6"),),
+        "fast_bound": 256,
+        "filled": (),
+        "fixture": (
+            "kinematics_steps",
+            {"sigma": "sigma", "J": "J", "C": "C"},
+            {"loaded": "loaded_symmetric"},
+        ),
+    },
+    {
+        "name": "hw_increment",
+        "function": "taichi.nw._kin_hw:hw_increment_form",
+        "inputs": (
+            ("F_n", "f3x3", "near_identity"),
+            ("F", "f3x3", "near_identity"),
+        ),
+        "static": (),
+        "outputs": (("H", "f3x3"), ("D", "f3x3"), ("R", "f3x3"), ("A", "f3x3"), ("B", "f3x3"), ("status", "i")),
+        "fast_bound": 256,
+        "filled": ("B",),
+        "fixture": (
+            "kinematics_steps",
+            {"F_n": "Fn", "F": "F"},
+            {"H": "H", "D": "D", "R": "R", "A": "Ainv", "B": "B"},
+        ),
+    },
+    {
+        "name": "green_strain",
+        "function": "taichi.nw._kin_strain:green_strain_form",
+        "inputs": (
+            ("F", "f3x3", "normal"),
+        ),
+        "static": (),
+        "outputs": (("E", "f3x3"),),
+        "fast_bound": 256,
+        "filled": (),
+        "fixture": ("kinematics_steps", {"F": "F"}, {"E": "strain"}),
+    },
+    {
+        "name": "admissible_rank1_jump",
+        "function": "taichi.nw._kin_jump:admissible_rank1_jump_form",
+        # A small normal keeps the bounds far apart and the current component between them; the
+        # trial component is on both sides of them.
+        "inputs": (
+            ("F", "f3x3", "near_identity"),
+            ("n", "f3", "fraction"),
+            ("c", "f", "fraction"),
+            ("current", "f3", "fraction"),
+            ("trial", "f3", "normal"),
+        ),
+        "static": (),
+        "outputs": (("a", "f3"), ("lo", "f"), ("hi", "f"), ("projected", "f"), ("status", "i")),
+        "fast_bound": 256,
+        "filled": (),
+        "fixture": (
+            "kinematics_steps",
+            {"F": "F", "n": "n", "c": "c", "current": "current", "trial": "trial"},
+            {"a": "a", "lo": "lo", "hi": "hi", "projected": "projected"},
+        ),
+    },
+    *(
+        {
+            "name": f"hw_increment_velocity_{n}",
+            "function": "taichi.nw._kin_hw:hw_velocity_form",
+            "inputs": (("v", f"f{n}x3", "normal"), ("grad", f"f{n}x3", "normal"), ("dt", "f", "normal")),
+            "static": (),
+            "outputs": (("D", "f3x3"), ("R", "f3x3")),
+            "fast_bound": 256,
+            "filled": (),
+            "fixture": (
+                "element_points",
+                {"v": f"values_{n}", "grad": f"dN_dX_{n}", "dt": "step"},
+                {"D": f"rate_{n}", "R": f"half_rotation_{n}"},
+            ),
+        }
+        for n in (4, 8, 10, 20)
+    ),
+    *(
+        {
+            "name": f"pk2_to_pk1_tangent_{n}x{n}",
+            "function": "taichi.nw._kin_material:pk2_to_pk1_tangent_form",
+            "inputs": (("F", "f3x3", "near_identity"), ("S", "f3x3", "normal"), ("C", f"f{n}x{n}", "normal")),
+            "static": (),
+            "outputs": (("dPdF", "f9x9"),),
+            "fast_bound": 256,
+            "filled": (),
+            "fixture": ("pk1_tangent", {"F": "F", "S": "S", "C": "C"}, {"dPdF": None}, {"layout": layout}),
+        }
+        for n, layout in ((6, "mandel"), (9, "full"))
+    ),
+)

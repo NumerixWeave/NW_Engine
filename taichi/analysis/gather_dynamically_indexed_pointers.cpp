@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/analysis/gather_uniquely_accessed_pointers.h"
 #include "taichi/ir/ir.h"
 #include "taichi/ir/analysis.h"
@@ -89,6 +91,14 @@ class DynamicIndexingAnalyzer : public BasicStmtVisitor {
 
     if (global_ptr) {
       record_dynamic_indexed_ptr(global_ptr);
+      // In SOA layout the other components do not share the parent SNode.
+      for (auto *component : stmt->component_snodes) {
+        for (auto *other_global_ptr : global_ptrs_) {
+          if (other_global_ptr->snode == component) {
+            dynamically_indexed_ptrs_.insert(other_global_ptr);
+          }
+        }
+      }
     }
 
     if (extern_ptr) {

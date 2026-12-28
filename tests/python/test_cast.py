@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import pytest
 
 import taichi as ti
@@ -116,6 +117,37 @@ def test_bit_cast():
     func1()
     func2()
     assert z[None] == 2333
+
+
+@pytest.mark.parametrize(
+    "src,dst",
+    [
+        (ti.f32, ti.i64),
+        (ti.i64, ti.f32),
+        (ti.f64, ti.i32),
+        (ti.i32, ti.f64),
+        (ti.i32, ti.i16),
+        (ti.u1, ti.u8),
+        (ti.u8, ti.u1),
+    ],
+)
+@test_utils.test(arch=[ti.cpu, ti.cuda])
+def test_bit_cast_size_mismatch(src, dst):
+    @ti.kernel
+    def constant():
+        x = ti.bit_cast(ti.cast(1, src), dst)
+
+    @ti.kernel
+    def scalar(a: src):
+        x = ti.bit_cast(a, dst)
+
+    @ti.kernel
+    def vector(a: ti.types.vector(2, src)):
+        x = ti.bit_cast(a, dst)
+
+    for kernel, args in ((constant, ()), (scalar, (1,)), (vector, (ti.Vector([1, 1], src),))):
+        with pytest.raises(ti.TaichiTypeError, match="'bit_cast' requires types of the same size"):
+            kernel(*args)
 
 
 @test_utils.test(arch=ti.cpu)

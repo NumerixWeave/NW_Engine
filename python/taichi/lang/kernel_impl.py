@@ -39,7 +39,7 @@ from taichi.lang.exception import (
 from taichi.lang.expr import Expr
 from taichi.lang.kernel_arguments import KernelArgument
 from taichi.lang.matrix import MatrixType
-from taichi.lang.shell import _shell_pop_print
+from taichi.lang.shell import _pop_print_after_launch, _shell_pop_print
 from taichi.lang.struct import StructType
 from taichi.lang.util import cook_dtype, has_paddle, has_pytorch, to_taichi_type
 from taichi.types import (
@@ -126,6 +126,18 @@ def pyfunc(fn):
 
 # Inlined calls in one kernel transform share a snapshot of each source file.
 _transform_stamps = ContextVar("_transform_stamps", default=None)
+
+
+_decomposition_sites = ContextVar("_decomposition_sites", default=None)
+
+
+def _transform_callable(tree, ctx):
+    """Inlined functions share warning sites with the enclosing kernel or real function."""
+    token = _decomposition_sites.set(set())
+    try:
+        return transform_tree(tree, ctx)
+    finally:
+        _decomposition_sites.reset(token)
 
 
 def _source_file_stamp(path):
@@ -281,12 +293,17 @@ def _process_args(self, args, kwargs):
 
 class Func:
     function_counter = 0
+    # Real-function instances whose body is being built or was built inside
+    # the outermost build in progress, as (Func, instance id).
+    _building = []
 
     def __init__(self, _func, _classfunc=False, _pyfunc=False, is_real_function=False):
         self.func = _func
         self.func_id = Func.function_counter
         Func.function_counter += 1
         self.compiled = None
+        # Instance id -> the error that ended the build of that instance.
+        self.failed = {}
         self.classfunc = _classfunc
         self.pyfunc = _pyfunc
         self.is_real_function = is_real_function
@@ -318,12 +335,15 @@ class Func:
                 self.compiled = {}
             if key.instance_id not in self.compiled:
                 self.do_compile(key=key, args=args, arg_features=arg_features)
+            if key.instance_id in self.failed:
+                # The cached function has no finished body: report the first error again.
+                raise self.failed[key.instance_id]
             return self.func_call_rvalue(key=key, args=args)
         tree, ctx = _get_tree_and_ctx(
             self,
             is_kernel=False,
             args=args,
-            ast_builder=impl.get_runtime().current_kernel.ast_builder(),
+            ast_builder=impl.get_runtime().compiling_callable.ast_builder(),
             is_real_function=self.is_real_function,
         )
         ret = transform_tree(tree, ctx)
@@ -389,13 +409,28 @@ class Func:
         def func_body():
             old_callable = impl.get_runtime().compiling_callable
             impl.get_runtime().compiling_callable = fn
-            ctx.ast_builder = fn.ast_builder()
-            transform_tree(tree, ctx)
-            impl.get_runtime().compiling_callable = old_callable
+            try:
+                ctx.ast_builder = fn.ast_builder()
+                _transform_callable(tree, ctx)
+            finally:
+                impl.get_runtime().compiling_callable = old_callable
 
         self.taichi_functions[key.instance_id] = fn
         self.compiled[key.instance_id] = func_body
-        self.taichi_functions[key.instance_id].set_function_body(func_body)
+        # The entries stay cached while the body is built, so that a recursive
+        # call finds them. If the build fails, this instance and every instance
+        # built inside it (which may call this one) remember the error.
+        first = len(Func._building)
+        Func._building.append((self, key.instance_id))
+        try:
+            self.taichi_functions[key.instance_id].set_function_body(func_body)
+        except Exception as error:
+            for owner, instance_id in Func._building[first:]:
+                owner.failed[instance_id] = error
+            raise
+        finally:
+            if first == 0:
+                del Func._building[:]
 
     def extract_arguments(self):
         sig = inspect.signature(self.func)
@@ -412,6 +447,7 @@ class Func:
                     self.return_type = self.return_type.__args__
             if not isinstance(self.return_type, (list, tuple)):
                 self.return_type = (self.return_type,)
+            self.return_type = tuple(primitive_types.canonical_type(t) for t in self.return_type)
             for i, return_type in enumerate(self.return_type):
                 if return_type is Ellipsis:
                     raise TaichiSyntaxError("Ellipsis is not supported in return type annotations")
@@ -427,7 +463,7 @@ class Func:
                 raise TaichiSyntaxError("Taichi functions do not support keyword parameters")
             if param.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD:
                 raise TaichiSyntaxError('Taichi functions only support "positional or keyword" parameters')
-            annotation = param.annotation
+            annotation = primitive_types.canonical_type(param.annotation)
             if annotation is inspect.Parameter.empty:
                 if i == 0 and self.classfunc:
                     annotation = template()
@@ -470,8 +506,10 @@ class _FieldView:
     wait is added to the launch.
 
     The view owns nothing and does not keep the field alive. It is valid for
-    one kernel call made while the field's SNode tree exists; ``ti.nw.linalg``
-    builds one per call from ``Program.nw_field_view``.
+    kernel calls made while the field's SNode tree exists. ``ti.nw.linalg``
+    builds it from ``Program.nw_field_view``, keeps it on the field and checks
+    before every call that the tree is the one it was built for. A view is
+    not modified after construction.
     """
 
     __slots__ = ("ptr", "nbytes", "shape", "element_type")
@@ -481,6 +519,82 @@ class _FieldView:
         self.nbytes = nbytes
         self.shape = shape
         self.element_type = element_type
+
+
+class _ViewLaunches:
+    """Launch contexts of one kernel instance on one set of field views, for repeated launches.
+
+    ``Kernel.launch_kernel`` makes a context and sets every argument in every
+    call. On the host this costs more than the rest of the launch once a
+    kernel has a few arrays. A context kept here has its arrays set, and a
+    launch sets only the numbers that differ from those it was last given.
+
+    ``state`` is ``(kernel, numbers, views, free)``: the compiled kernel the
+    rest belongs to, the ``(position, launch index, type, setter name)`` of
+    each number, the ``(position, launch index)`` of each view, and the
+    contexts not in use, each with its last arguments. A launch takes a
+    context out of ``free`` and returns it after success. A nested or
+    concurrent launch and the one after an error therefore get another.
+    ``state`` is replaced as a whole when the instance was compiled again.
+
+    The caller passes the same views in every call of one object.
+    """
+
+    __slots__ = ("state",)
+
+    def __init__(self):
+        self.state = (None, (), (), [])
+
+    @staticmethod
+    def _layout(arguments, args):
+        """``(numbers, views)`` of a call, or None if it has an argument of another kind."""
+        numbers, views, index = [], [], 0
+        for position, (argument, value) in enumerate(zip(arguments, args)):
+            needed = argument.annotation
+            if isinstance(needed, template):
+                continue
+            if type(value) is _FieldView and isinstance(needed, ndarray_type.NdarrayType):
+                views.append((position, (index,)))
+            elif id(needed) in primitive_types.real_type_ids:
+                numbers.append((position, (index,), float, "set_arg_float"))
+            elif id(needed) in primitive_types.integer_type_ids and is_signed(cook_dtype(needed)):
+                numbers.append((position, (index,), int, "set_arg_int"))
+            else:
+                return None
+            index += 1
+        # launch_kernel reports too many arguments.
+        return (tuple(numbers), tuple(views)) if index <= 64 else None
+
+    def launch(self, kernel, kernel_cpp, args):
+        """Launch ``kernel_cpp``. False, with nothing done, if this call needs ``launch_kernel``."""
+        if kernel.return_type is not None or kernel.has_print or len(args) != len(kernel.arguments):
+            return False
+        bound, numbers, views, free = self.state
+        if bound is not kernel_cpp:
+            layout = self._layout(kernel.arguments, args)
+            if layout is None:
+                return False
+            numbers, views = layout
+            free = []
+            self.state = (kernel_cpp, numbers, views, free)
+        for position, _, kind, _ in numbers:
+            # launch_kernel converts other types or rejects them.
+            if type(args[position]) is not kind:
+                return False
+        try:
+            launch_ctx, last = free.pop()
+        except IndexError:
+            launch_ctx, last = kernel_cpp.make_launch_context(), None
+            for position, index in views:
+                view = args[position]
+                launch_ctx.set_arg_external_array_with_shape(index, view.ptr, view.nbytes, view.shape, 0)
+        for position, index, _, setter in numbers:
+            value = args[position]
+            if last is None or value is not last[position]:
+                getattr(launch_ctx, setter)(index, value)
+        kernel._submit(kernel_cpp, launch_ctx)
+        free.append((launch_ctx, args))
+        return True
 
 
 class TaichiCallableTemplateMapper:
@@ -622,10 +736,12 @@ class TaichiCallableTemplateMapper:
             raise TypeError(f"{self.num_args} argument(s) needed but {len(args)} provided.")
 
         key = self.extract(args)
-        if key not in self.mapping:
-            count = len(self.mapping)
-            self.mapping[key] = count
-        return self.mapping[key], key
+        # One lookup: hashing the key calls into C++ for every type in it.
+        instance_id = self.mapping.get(key)
+        if instance_id is None:
+            instance_id = len(self.mapping)
+            self.mapping[key] = instance_id
+        return instance_id, key
 
 
 def _get_global_vars(_func):
@@ -695,6 +811,7 @@ class Kernel:
                     self.return_type = self.return_type.__args__
             if not isinstance(self.return_type, (list, tuple)):
                 self.return_type = (self.return_type,)
+            self.return_type = tuple(primitive_types.canonical_type(t) for t in self.return_type)
             for return_type in self.return_type:
                 if return_type is Ellipsis:
                     raise TaichiSyntaxError("Ellipsis is not supported in return type annotations")
@@ -712,7 +829,7 @@ class Kernel:
                 raise TaichiSyntaxError("Taichi kernels do not support keyword parameters")
             if param.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD:
                 raise TaichiSyntaxError('Taichi kernels only support "positional or keyword" parameters')
-            annotation = param.annotation
+            annotation = primitive_types.canonical_type(param.annotation)
             if param.annotation is inspect.Parameter.empty:
                 if i == 0 and self.classkernel:  # The |self| parameter
                     annotation = template()
@@ -746,7 +863,8 @@ class Kernel:
     def materialize(self, key=None, args=None, arg_features=None):
         if key is None:
             key = (self.func, 0, self.autodiff_mode)
-        self.runtime.materialize()
+        if self.runtime._has_pending_fields():
+            self.runtime.materialize()
 
         if key in self.compiled_kernels:
             return
@@ -782,7 +900,7 @@ class Kernel:
             stamp_token = _transform_stamps.set({})
             try:
                 ctx.ast_builder = kernel_cxx.ast_builder()
-                transform_tree(tree, ctx)
+                _transform_callable(tree, ctx)
                 if not ctx.is_real_function:
                     if self.return_type and ctx.returned != ReturnStatus.ReturnedValue:
                         raise TaichiSyntaxError("Kernel has a return type but does not have a return statement")
@@ -795,6 +913,20 @@ class Kernel:
         taichi_kernel = impl.get_runtime().prog.create_kernel(taichi_ast_generator, kernel_name, self.autodiff_mode)
         assert key not in self.compiled_kernels
         self.compiled_kernels[key] = taichi_kernel
+
+    def _submit(self, t_kernel, launch_ctx):
+        """Compile ``t_kernel`` if it is not in the cache and launch it with the arguments in ``launch_ctx``."""
+        try:
+            prog = impl.get_runtime().prog
+            # Compile kernel (& Online Cache & Offline Cache)
+            compiled_kernel_data = prog.compile_kernel(prog.config(), prog.get_device_caps(), t_kernel)
+            # Launch kernel
+            prog.launch_kernel(compiled_kernel_data, launch_ctx)
+        except Exception as e:
+            e = handle_exception_from_cpp(e)
+            if impl.get_runtime().print_full_traceback:
+                raise e
+            raise e from None
 
     def launch_kernel(self, t_kernel, *args):
         assert len(args) == len(self.arguments), f"{len(self.arguments)} arguments needed but {len(args)} provided"
@@ -990,7 +1122,10 @@ class Kernel:
 
         set_later_list = []
 
-        def recursive_set_args(needed, provided, v, indices):
+        # The function gets itself as |recurse| instead of naming itself: a
+        # nested function that names itself is a reference cycle, which would
+        # keep |launch_ctx| and |tmps| until the garbage collector runs.
+        def recursive_set_args(needed, provided, v, indices, recurse):
             in_argpack = len(indices) > 1
             nonlocal actual_argument_slot, exceed_max_arg_num, set_later_list
             if actual_argument_slot >= max_arg_num:
@@ -1002,7 +1137,7 @@ class Kernel:
                     raise TaichiRuntimeTypeError.get(indices, str(needed), str(provided))
                 idx_new = 0
                 for j, (name, anno) in enumerate(needed.members.items()):
-                    idx_new += recursive_set_args(anno, type(v[name]), v[name], indices + (idx_new,))
+                    idx_new += recurse(anno, type(v[name]), v[name], indices + (idx_new,), recurse)
                 launch_ctx.set_arg_argpack(indices, v._ArgPack__argpack)
                 return 1
             # Note: do not use sth like "needed == f32". That would be slow.
@@ -1073,7 +1208,17 @@ class Kernel:
             if isinstance(needed_, template):
                 template_num += 1
                 continue
-            recursive_set_args(needed_, type(val), val, (i - template_num,))
+            # The same call as set_arg_ext_array makes for a field view,
+            # without the type tests of the other argument kinds.
+            if (
+                type(val) is _FieldView
+                and isinstance(needed_, ndarray_type.NdarrayType)
+                and actual_argument_slot < max_arg_num
+            ):
+                actual_argument_slot += 1
+                launch_ctx.set_arg_external_array_with_shape((i - template_num,), val.ptr, val.nbytes, val.shape, 0)
+                continue
+            recursive_set_args(needed_, type(val), val, (i - template_num,), recursive_set_args)
 
         for i, (set_arg_func, params) in enumerate(set_later_list):
             set_arg_func((len(args) - template_num + i,), *params)
@@ -1083,17 +1228,7 @@ class Kernel:
                 f"The number of elements in kernel arguments is too big! Do not exceed {max_arg_num} on {_ti_core.arch_name(impl.current_cfg().arch)} backend."
             )
 
-        try:
-            prog = impl.get_runtime().prog
-            # Compile kernel (& Online Cache & Offline Cache)
-            compiled_kernel_data = prog.compile_kernel(prog.config(), prog.get_device_caps(), t_kernel)
-            # Launch kernel
-            prog.launch_kernel(compiled_kernel_data, launch_ctx)
-        except Exception as e:
-            e = handle_exception_from_cpp(e)
-            if impl.get_runtime().print_full_traceback:
-                raise e
-            raise e from None
+        self._submit(t_kernel, launch_ctx)
 
         ret = None
         ret_dt = self.return_type
@@ -1163,6 +1298,42 @@ class Kernel:
         key = self.ensure_compiled(*args)
         kernel_cpp = self.compiled_kernels[key]
         return self.launch_kernel(kernel_cpp, *args)
+
+    def _launch_instance(self, key, *args, views=None):
+        """Call the kernel with ``args`` without looking its instance up: ``key`` is what ``ensure_compiled`` gave.
+
+        For a caller that keeps the arguments of an earlier call. ``args`` are
+        all arguments in order, and every one that takes part in the choice of
+        the instance (templates, and the element type and dimension of arrays)
+        must be the one ``ensure_compiled`` saw; numbers may differ. That is
+        not checked here. The rest of a call is as in ``__call__``: pending
+        fields are materialized, the instance is looked up by its key, since a
+        destroyed SNode tree and ``ti.reset()`` drop all instances, and
+        ``launch_kernel`` checks each number it sets. In a graphical shell the
+        print buffer is emptied afterwards. Without an instance, or
+        while a ``ti.ad.Tape`` or forward-mode context records, this is an
+        ordinary call. Errors are raised as by the decorated function.
+
+        ``views`` is the :class:`_ViewLaunches` the caller keeps with the
+        arguments, or None.
+        """
+        runtime = self.runtime
+        try:
+            if runtime.target_tape is None and runtime.fwd_mode_manager is None:
+                if runtime._has_pending_fields():
+                    runtime.materialize()
+                kernel_cpp = self.compiled_kernels.get(key)
+                if kernel_cpp is not None:
+                    ret = None
+                    if views is None or not views.launch(self, kernel_cpp, args):
+                        ret = self.launch_kernel(kernel_cpp, *args)
+                    _pop_print_after_launch()
+                    return ret
+            return self(*args)
+        except (TaichiCompilationError, TaichiRuntimeError) as e:
+            if impl.get_runtime().print_full_traceback:
+                raise e
+            raise type(e)("\n" + str(e)) from None
 
 
 # For a Taichi class definition like below:

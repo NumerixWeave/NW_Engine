@@ -916,6 +916,19 @@ def _check_device_tolerances(dtype):
             run(equilibrate)
             assert code[None] == expected
         tol[None] = 0
+        info = np.finfo(_np(dtype))
+        large = matrix * _np(dtype)(2.0 ** (info.maxexp - 2))
+        large[0, 1] = info.smallest_subnormal
+        a.from_numpy(large)
+        run(equilibrate)
+        assert code[None] == nws.STATUS_OK
+        for index in np.ndindex(matrix.shape):
+            for value in (np.nan, np.inf, -np.inf):
+                bad = matrix.copy()
+                bad[index] = value
+                a.from_numpy(bad)
+                run(equilibrate)
+                assert code[None] == nws.STATUS_NONFINITE
         matrix[0] = 0
         for value in (np.nan, np.inf, -np.inf):
             matrix[3, 5] = value
@@ -1376,7 +1389,12 @@ def test_subnormal_equilibration_scale(dtype, axis):
     status = run()
     scale_bits = scale.to_numpy().view(uint).item()
     one_bits = np.array(1, dt).view(uint).item()
-    assert (status, scale_bits) in ((nws.STATUS_OK, tiny_bits), (nws.STATUS_ZERO_PIVOT, one_bits))
+    allowed = [(nws.STATUS_OK, tiny_bits), (nws.STATUS_ZERO_PIVOT, one_bits)]
+    if ti.lang.impl.current_cfg().arch == ti.x64:
+        # x86-64 flushes subnormal results but reads subnormal operands, so the scale is
+        # found and the scaled pivot can still be lost.
+        allowed.append((nws.STATUS_ZERO_PIVOT, tiny_bits))
+    assert (status, scale_bits) in allowed
 
 
 @test_utils.test(arch=NATIVE_ARCHS)

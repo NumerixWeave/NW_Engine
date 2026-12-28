@@ -9,10 +9,11 @@ count grows by a bounded packing cost per site.
 
 import re
 
+import numpy as np
 import pytest
 
 import taichi as ti
-from taichi.nw import _compensated, solvers
+from taichi.nw import _compensated, _lu, solvers
 from taichi.nw import tensors as tt
 from tests import test_utils
 
@@ -144,6 +145,16 @@ def _lu_solve_unscaled(A, b):
     return solvers.lu_solve(fac, b, scaled=False), fac.status
 
 
+def _lu_factor_solve(A, b):
+    status, x = _lu._factor_solve(A, b)
+    return x, status
+
+
+def _lu_row_scaled_solve(A, b):
+    status, X = _lu._row_scaled_solve(A, b)
+    return X, status
+
+
 def _triangular_solve(A, b):
     return solvers.triangular_solve(A, b)
 
@@ -173,6 +184,8 @@ SOLVER_CALLS = {
     "lu_factor_unscaled": SolverCall((6, 7, 9), "matrix", _lu_unscaled),
     "lu_solve_unscaled": SolverCall((6, 7, 9), "rhs_matrix", _lu_solve_unscaled),
     "lu_solve_mat": SolverCall((7, 6, 9), "rhs_matrix", _lu_solve),
+    "lu_factor_solve_vec": SolverCall((5, 4, 2), "vector", _lu_factor_solve),
+    "lu_row_scaled_solve": SolverCall((7, 6, 9), "rhs_matrix", _lu_row_scaled_solve),
     "triangular_solve": SolverCall((3, 7), "vector", _triangular_solve),
     "cholesky_factor": SolverCall((3, 5), "matrix", _cholesky_factor),
     "cholesky_solve_vec": SolverCall((3, 5), "vector", _cholesky_solve),
@@ -220,3 +233,38 @@ def test_one_statement_per_solver_call_site(capfd, op, sites):
     run()
     block = _last_ir_block(capfd.readouterr().out)
     assert len(re.findall(rf": nw\.{op}<f64>", block)) == sites
+
+
+@pytest.mark.parametrize("kept", ["inverse", "det", "status", "inverse+det", "det+status", "inverse+status"])
+@test_utils.test(arch=[ti.cpu], default_fp=ti.f64, print_ir=True)
+def test_native_inverse_with_dropped_outputs(capfd, kept):
+    """A caller that drops outputs of the native inverse3_det still holds one statement, and
+    the outputs it keeps are right: every output has storage of its own, used or not."""
+    A = ti.Matrix.field(3, 3, ti.f64, shape=2)
+    out = ti.field(ti.f64, shape=2)
+    data = np.zeros((2, 3, 3))
+    data[0] = np.diag([2.0, 4.0, 8.0])
+    A.from_numpy(data)
+
+    @ti.kernel
+    def run():
+        for i in A:
+            B, d, s = tt.inverse3_det(A[i], native=True)
+            acc = 0.0
+            if ti.static("inverse" in kept):
+                acc += B.sum()
+            if ti.static("det" in kept):
+                acc += d
+            if ti.static("status" in kept):
+                acc += s
+            out[i] = acc
+
+    capfd.readouterr()
+    run()
+    block = _last_ir_block(capfd.readouterr().out)
+    assert len(re.findall(r": nw\.inverse3_det<f64>", block)) == 1
+    # diag(2, 4, 8): entries of the inverse sum to 0.875, determinant 64, status 0. The
+    # zero matrix: zero inverse and determinant, status 19.
+    parts = kept.split("+")
+    regular = 0.875 * ("inverse" in parts) + 64.0 * ("det" in parts)
+    assert out.to_numpy().tolist() == [regular, 19.0 * ("status" in parts)]

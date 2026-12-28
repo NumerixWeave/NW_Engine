@@ -593,8 +593,9 @@ def _ptx_definitions(text):
 @pytest.mark.parametrize("dtype", ["f64", "f32"])
 @pytest.mark.parametrize("policy", ["default", "outline", "inline"])
 def test_cuda_mandel_transform_keeps_temporaries_out_of_local_memory(dtype, policy, tmp_path):
-    """The CUDA pipeline unrolls no loop that is not marked for unrolling. If
-    the Mandel body's loops stay rolled, its temporaries (qm and tmp, 72
+    """The Mandel body's loops are marked for full unrolling, so they unroll
+    whatever the pipeline's unrolling switch. If they stay rolled, its
+    temporaries (qm and tmp, 72
     elements) live in per-thread local memory: the outlined body then has a
     __local_depot and loop headers, an inlined body enlarges the kernel's
     depot beyond its operands, and the transform runs several times slower
@@ -604,7 +605,13 @@ def test_cuda_mandel_transform_keeps_temporaries_out_of_local_memory(dtype, poli
     script = tmp_path / "mandel_ptx.py"
     script.write_text(_MANDEL_PTX_SCRIPT)
     env = dict(os.environ)
-    for name in ("TI_NW_CUDA_TARGET", "TI_OFFLINE_CACHE_FILE_PATH", "TI_ARCH"):
+    for name in (
+        "TI_NW_CUDA_TARGET",
+        "TI_NW_CUDA_LOOP_UNROLL",
+        "TI_NW_CUDA_SLP",
+        "TI_OFFLINE_CACHE_FILE_PATH",
+        "TI_ARCH",
+    ):
         env.pop(name, None)
     result = subprocess.run(
         [sys.executable, str(script), dtype, policy],
@@ -645,6 +652,79 @@ def test_cuda_mandel_transform_keeps_temporaries_out_of_local_memory(dtype, poli
         element = 8 if dtype == "f64" else 4
         depot = sum(int(size) for size in re.findall(r"__local_depot\d+\[(\d+)\]", kernels[0]))
         assert depot < 90 * element, kernels[0]
+
+
+# Compiles one kernel with a single full (9x9) transform per point on CUDA
+# under the default policy and pipeline, and writes the PTX of every module to
+# the working directory.
+_FULL_PTX_SCRIPT = textwrap.dedent(
+    """
+    import sys
+    import numpy as np
+    import taichi as ti
+    from taichi.nw import tensors as tt
+
+    dtype = getattr(ti, sys.argv[1])
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False, print_kernel_asm=True)
+    n = 256
+    C = ti.Matrix.field(9, 9, dtype, shape=n)
+    A = ti.Matrix.field(3, 3, dtype, shape=n)
+    out = ti.Matrix.field(9, 9, dtype, shape=n)
+    np_dtype = np.float64 if dtype == ti.f64 else np.float32
+    A.from_numpy(np.broadcast_to(np.eye(3), (n, 3, 3)).astype(np_dtype))
+    C.from_numpy(np.arange(n * 81).reshape(n, 9, 9).astype(np_dtype))
+
+    @ti.kernel
+    def nw_full_once():
+        for i in C:
+            out[i] = tt.tensor4_transform(C[i], A[i], representation="full")
+
+    nw_full_once()
+    # The identity leaves every operator unchanged.
+    np.testing.assert_allclose(out.to_numpy(), C.to_numpy(), rtol=1e-6, atol=1e-6)
+    ti.reset()
+    """
+)
+
+
+@pytest.mark.parametrize("dtype", ["f64", "f32"])
+def test_cuda_full_transform_stays_rolled(dtype, tmp_path):
+    """The full body is designed to stay rolled: unrolled in f64 it would keep
+    about 290 32-bit registers live, more than the 255 of a CUDA thread. Its
+    loops are marked to stay rolled, so with the CUDA pipeline's unrolling on
+    (the default) the outlined body still has its 14 loops (three or four
+    nested per mode product, four products) and keeps its two 81-element
+    temporaries in local memory."""
+    if ti.cuda not in test_utils.expected_archs():
+        pytest.skip("CUDA not available")
+    script = tmp_path / "full_ptx.py"
+    script.write_text(_FULL_PTX_SCRIPT)
+    env = dict(os.environ)
+    for name in (
+        "TI_NW_CUDA_TARGET",
+        "TI_NW_CUDA_LOOP_UNROLL",
+        "TI_NW_CUDA_SLP",
+        "TI_OFFLINE_CACHE_FILE_PATH",
+        "TI_ARCH",
+    ):
+        env.pop(name, None)
+    result = subprocess.run(
+        [sys.executable, str(script), dtype], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=600
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    definitions = {}
+    for path in sorted(tmp_path.glob("taichi_kernel_nvptx_*.ptx")):
+        definitions.update(_ptx_definitions(path.read_bytes().rstrip(b"\0").decode()))
+    body_name = f"nw_tensor4_transform_full_{dtype}"
+    # On CUDA the full body is outlined by default (a device function).
+    assert body_name in definitions, sorted(definitions)
+    body = definitions[body_name]
+    # It relies on the verbose assembly comments, one per loop header.
+    assert body.count("Loop Header") >= 14, body
+    element = 8 if dtype == "f64" else 4
+    depot = sum(int(size) for size in re.findall(r"__local_depot\d+\[(\d+)\]", body))
+    assert depot >= 2 * 81 * element, body
 
 
 # Compiles two CUDA kernels that sum four Mandel transforms per point, one
@@ -710,7 +790,13 @@ def test_cuda_transform_add_carries_the_sum_in_fma_chains(tmp_path):
     script = tmp_path / "mandel_add_ptx.py"
     script.write_text(_MANDEL_ADD_PTX_SCRIPT)
     env = dict(os.environ)
-    for name in ("TI_NW_CUDA_TARGET", "TI_OFFLINE_CACHE_FILE_PATH", "TI_ARCH"):
+    for name in (
+        "TI_NW_CUDA_TARGET",
+        "TI_NW_CUDA_LOOP_UNROLL",
+        "TI_NW_CUDA_SLP",
+        "TI_OFFLINE_CACHE_FILE_PATH",
+        "TI_ARCH",
+    ):
         env.pop(name, None)
     result = subprocess.run(
         [sys.executable, str(script)], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=600

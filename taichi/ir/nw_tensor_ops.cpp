@@ -4,11 +4,13 @@
 #include "taichi/ir/nw_tensor_ops.h"
 
 #include <mutex>
+#include <utility>
 
 #include "taichi/common/commit_hash.h"
 #include "taichi/ir/type_factory.h"
 #include "taichi/ir/type_utils.h"
-// Generated at configure time from runtime_module/nw_tensor_ops.h; defines
+// Generated at configure time from the native bodies in runtime_module/
+// (nw_tensor_ops.h, runtime_nw.cpp, nw_generated/); defines
 // TI_NW_NATIVE_BODY_SHA256.
 #include "taichi/ir/nw_native_body_hash.h"
 
@@ -196,6 +198,104 @@ std::string shape_text(const std::vector<int> &shape) {
   return "";
 }
 
+// Operations whose body is generated (see "Generated bodies" in
+// runtime_module/nw_tensor_ops.h), with the signatures of their operands and
+// results: words separated by spaces, 'f' for the element type or 'i' for
+// i32, followed by a shape ("f3x3"); no shape is a scalar.
+struct GeneratedOp {
+  TensorOp op;
+  const char *inputs;
+  const char *outputs;
+  // Whether the body stays a call on the CPU backends by default.
+  bool cpu_call;
+};
+
+const GeneratedOp *generated_op(TensorOp op) {
+  static const std::vector<GeneratedOp> ops = {
+#define PER_NW_GENERATED_OP(name, inputs, outputs, cpu_call) \
+  {TensorOp::name, inputs, outputs, cpu_call},
+#include "taichi/inc/nw_generated_ops.inc.h"
+#undef PER_NW_GENERATED_OP
+  };
+  for (const auto &entry : ops) {
+    if (entry.op == op) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+// The words of a signature as (kind, shape) pairs: "f3x3 i" gives
+// ('f', {3, 3}) and ('i', {}).
+std::vector<std::pair<char, std::vector<int>>> parse_signature(
+    const std::string &text) {
+  std::vector<std::pair<char, std::vector<int>>> words;
+  std::size_t at = 0;
+  while (at < text.size()) {
+    if (text[at] == ' ') {
+      ++at;
+      continue;
+    }
+    std::pair<char, std::vector<int>> word{text[at++], {}};
+    while (at < text.size() && text[at] != ' ') {
+      if (text[at] == 'x') {
+        ++at;
+        continue;
+      }
+      std::size_t used = 0;
+      word.second.push_back(std::stoi(text.substr(at), &used));
+      at += used;
+    }
+    words.push_back(word);
+  }
+  return words;
+}
+
+// Type check of a generated operation against its signatures: the float
+// operands share one element type, every operand has its shape, and an 'i'
+// operand is an i32 scalar.
+std::string infer_generated_types(const GeneratedOp &entry,
+                                  const std::vector<DataType> &inputs,
+                                  std::vector<DataType> *outputs) {
+  const TensorOp op = entry.op;
+  const auto operands = parse_signature(entry.inputs);
+  std::string error = expect_arity(op, inputs, operands.size());
+  if (!error.empty()) {
+    return error;
+  }
+  std::vector<std::size_t> floats;
+  for (std::size_t i = 0; i < operands.size(); ++i) {
+    if (operands[i].first == 'f') {
+      floats.push_back(i);
+    }
+  }
+  DataType element = PrimitiveType::unknown;
+  if (!(error = common_float_element_of(op, inputs, floats, &element))
+           .empty()) {
+    return error;
+  }
+  for (std::size_t i = 0; i < operands.size(); ++i) {
+    error = operands[i].first == 'f'
+                ? expect_shape(op, i, "the operand", inputs[i],
+                               operands[i].second)
+                : expect_i32_shape(op, i, "the flags", inputs[i],
+                                   operands[i].second);
+    if (!error.empty()) {
+      return error;
+    }
+  }
+  for (const auto &result : parse_signature(entry.outputs)) {
+    if (result.first == 'i') {
+      outputs->push_back(PrimitiveType::i32);
+    } else if (result.second.empty()) {
+      outputs->push_back(element);
+    } else {
+      outputs->push_back(tensor(result.second, element));
+    }
+  }
+  return "";
+}
+
 std::mutex identity_mutex;
 std::string identity_override;
 
@@ -223,6 +323,9 @@ std::string infer_output_types(TensorOp op,
                                const std::vector<DataType> &inputs,
                                std::vector<DataType> *outputs) {
   outputs->clear();
+  if (const auto *entry = generated_op(op)) {
+    return infer_generated_types(*entry, inputs, outputs);
+  }
   DataType element = PrimitiveType::unknown;
   std::string error;
   switch (op) {
@@ -311,7 +414,8 @@ std::string infer_output_types(TensorOp op,
     }
     // Partial-pivot LU.
     case TensorOp::lu_factor_equilibrated:
-    case TensorOp::lu_factor_unscaled: {
+    case TensorOp::lu_factor_unscaled:
+    case TensorOp::lu_factor_rolled: {
       // Inputs: the square matrix and the pivot tolerance. Outputs, in the
       // member order of LUFactor: lu, perm, row_scale, col_scale, status,
       // min_scaled_pivot.
@@ -334,6 +438,7 @@ std::string infer_output_types(TensorOp op,
       return "";
     }
     case TensorOp::lu_solve_vec:
+    case TensorOp::lu_solve_vec_rolled:
     case TensorOp::lu_solve_mat:
     case TensorOp::lu_solve_unscaled: {
       const bool scaled = op != TensorOp::lu_solve_unscaled;
@@ -370,6 +475,51 @@ std::string infer_output_types(TensorOp op,
         return error;
       }
       outputs->push_back(inputs[rhs]);
+      return "";
+    }
+    case TensorOp::lu_factor_solve_vec: {
+      // Inputs: the square matrix of order 2 to 5, the pivot tolerance and
+      // the right-hand side. Outputs: x and the status.
+      int n = 0;
+      if (!(error = expect_arity(op, inputs, 3)).empty() ||
+          !(error = common_float_element(op, inputs, &element)).empty() ||
+          !(error =
+                expect_square_matrix(op, 0, "the matrix", inputs[0], 2, 5, &n))
+               .empty() ||
+          !(error = expect_scalar(op, 1, "the pivot tolerance", inputs[1]))
+               .empty() ||
+          !(error = expect_shape(op, 2, "the right-hand side", inputs[2], {n}))
+               .empty()) {
+        return error;
+      }
+      outputs->push_back(tensor({n}, element));
+      outputs->push_back(PrimitiveType::i32);
+      return "";
+    }
+    case TensorOp::lu_row_scaled_solve: {
+      // Inputs: the square matrix, the pivot tolerance, the right-hand-side
+      // matrix and the i32 flag for its columns after the first. Outputs: X
+      // and the status.
+      int n = 0;
+      if (!(error = expect_arity(op, inputs, 4)).empty() ||
+          !(error = common_float_element_of(op, inputs, {0, 1, 2}, &element))
+               .empty() ||
+          !(error =
+                expect_square_matrix(op, 0, "the matrix", inputs[0], 1, 9, &n))
+               .empty() ||
+          !(error = expect_scalar(op, 1, "the pivot tolerance", inputs[1]))
+               .empty() ||
+          !(error = expect_i32_shape(op, 3, "the column flag", inputs[3], {}))
+               .empty()) {
+        return error;
+      }
+      const auto shape = shape_of(inputs[2]);
+      if (shape.size() != 2 || shape[0] != n || shape[1] < 1 || shape[1] > 10)
+        return fmt::format(
+            "{} needs a {}-row RHS with 1 to 10 columns, got {}", op_name(op),
+            n, describe(inputs[2]));
+      outputs->push_back(inputs[2]);
+      outputs->push_back(PrimitiveType::i32);
       return "";
     }
     // Triangular solve.
@@ -473,6 +623,9 @@ std::string infer_output_types(TensorOp op,
       outputs->push_back(PrimitiveType::i32);
       return "";
     }
+    // Generated operations are checked from their signatures above.
+    default:
+      break;
   }
   return fmt::format("ti.nw operation id {} is not known",
                      static_cast<int>(op));
@@ -498,9 +651,14 @@ std::vector<int> native_static_args(TensorOp op,
     case TensorOp::lu_factor_equilibrated:
     case TensorOp::lu_solve_vec:
     case TensorOp::lu_factor_unscaled:
+    case TensorOp::lu_factor_solve_vec:
+    case TensorOp::lu_factor_rolled:
+    case TensorOp::lu_solve_vec_rolled:
       return {shape_of(inputs[0])[0]};
     case TensorOp::lu_solve_mat:
       return shape_of(inputs[5]);
+    case TensorOp::lu_row_scaled_solve:
+      return shape_of(inputs[2]);
     case TensorOp::lu_solve_unscaled: {
       const auto shape = shape_of(inputs[3]);
       return {shape[0], shape.size() == 1 ? 1 : shape[1]};
@@ -527,6 +685,19 @@ std::string native_symbol(TensorOp op, DataType element_type) {
 }
 
 bool native_outline_by_default(TensorOp op, Arch arch) {
+  // A generated body has no loops or arrays of its own, only scalars and
+  // branches, so inlined its operands, intermediate values and results are
+  // registers. On CUDA it is inlined: a call would pass every operand and
+  // result through local memory. On the CPU its row says whether it is a
+  // call: a small body is inlined, because the call and the frame traffic
+  // cost more than its arithmetic (a 3x3 inverse ran 1.1 to 1.7 times slower
+  // as a call), and a large one stays a call, which costs a few per cent and
+  // keeps one copy of the body per kernel (see _native_table.py). Flags are
+  // a constant of the caller, so an inlined body keeps one side of each
+  // choice they make; a call tests the bits at run time.
+  if (const auto *entry = generated_op(op)) {
+    return arch != Arch::cuda && entry->cpu_call;
+  }
   switch (op) {
     // The full body keeps its loops and two 81-element temporaries, so it
     // stays a call that LLVM optimizes once per module.
@@ -549,7 +720,7 @@ bool native_outline_by_default(TensorOp op, Arch arch) {
     // one, and inlining adds a copy of the body (several hundred
     // instructions) at every call site, so it stays a call. A call and an
     // inlined body are compiled for the same target (on a CPU backend the
-    // host, see TaichiLLVMContext::module_from_file), so for operands not
+    // host, see TaichiLLVMContext::link_nw_native_bodies), so for operands not
     // known at compile time the choice does not change results. An inlined
     // body may see constant operands, whose multiply-adds LLVM folds as fused
     // operations; where the target does not fuse them at run time (CUDA
@@ -577,11 +748,21 @@ bool native_outline_by_default(TensorOp op, Arch arch) {
     // frame of the caller, local memory on CUDA. Inlining adds a copy of the
     // body at every call site, so the compile time of a kernel grows with its
     // number of LU call sites; the "outline" policy keeps them calls.
+    // At orders 2 to 5 the solves on every backend, and the factorizations
+    // on CUDA except order 5 in f32, take bodies whose operands become
+    // registers only once inlined (see the table above lu_factor in
+    // runtime_module/nw_tensor_ops.h). The combined factor and solve
+    // and the rolled reference bodies follow the same rule, so that a
+    // comparison with them compares bodies, not calling forms.
     case TensorOp::lu_factor_equilibrated:
     case TensorOp::lu_solve_vec:
     case TensorOp::lu_factor_unscaled:
     case TensorOp::lu_solve_mat:
     case TensorOp::lu_solve_unscaled:
+    case TensorOp::lu_factor_solve_vec:
+    case TensorOp::lu_factor_rolled:
+    case TensorOp::lu_solve_vec_rolled:
+    case TensorOp::lu_row_scaled_solve:
       return false;
     // Triangular solve. Up to order 6 the body is fully unrolled and keeps
     // its operands in registers once inlined; larger orders keep the row loop
@@ -635,6 +816,10 @@ std::string native_identity() {
   }
   return fmt::format("abi={};body={};build={}", kNativeAbiVersion,
                      TI_NW_NATIVE_BODY_SHA256, TI_COMMIT_HASH);
+}
+
+const char *native_body_sha256() {
+  return TI_NW_NATIVE_BODY_SHA256;
 }
 
 void set_native_identity_override(const std::string &identity) {

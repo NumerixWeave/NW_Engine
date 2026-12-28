@@ -271,6 +271,22 @@ void fwd_audit_report(Stmt *access,
   }
 }
 
+bool is_deactivation(Stmt *stmt) {
+  auto *op = stmt->cast<SNodeOpStmt>();
+  return op && op->op_type == SNodeOpType::deactivate;
+}
+
+// Whether |stmt| stores to a quantised place. The data is converted before it
+// is stored, so the place need not hold the data afterwards.
+bool stores_quant(Stmt *stmt) {
+  for (auto *dest : irpass::analysis::get_store_destination(stmt)) {
+    if (is_quant(dest->ret_type.ptr_removed())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // Returns the value that the access at |position| (a load from |var|, or a
@@ -337,6 +353,9 @@ Stmt *CFGNode::get_store_forwarding_data(Stmt *var,
 
   // Check if store_stmt will ever influence the value of var
   auto may_contain_address = [&](Stmt *store_stmt, Stmt *var) {
+    if (irpass::analysis::may_deactivate(store_stmt, var)) {
+      return true;
+    }
     for (auto store_ptr : irpass::analysis::get_store_destination(store_stmt)) {
       if (var->is<MatrixPtrStmt>() && !store_ptr->is<MatrixPtrStmt>()) {
         // check for aliased address with var
@@ -362,11 +381,12 @@ Stmt *CFGNode::get_store_forwarding_data(Stmt *var,
   };
 
   // A statement that may have stored a value other than |result| to var's
-  // address.
+  // address. A store to a quantised place stores its data converted.
   auto may_overwrite = [&](Stmt *result, Stmt *stmt) {
-    return !irpass::analysis::same_value(
-               result, irpass::analysis::get_store_data(stmt)) &&
-           may_contain_address(stmt, var);
+    return may_contain_address(stmt, var) &&
+           (stores_quant(stmt) ||
+            !irpass::analysis::same_value(
+                result, irpass::analysis::get_store_data(stmt)));
   };
 
   // A local scalar variable has no other name, so only a store to the
@@ -416,8 +436,10 @@ Stmt *CFGNode::get_store_forwarding_data(Stmt *var,
    */
   auto update_result = [&](Stmt *stmt) {
     auto data = irpass::analysis::get_store_data(stmt);
-    if (!data) {     // not forwardable
-      return false;  // return nullptr
+    // A deactivation has no data. A quantised place holds the data of its
+    // store converted, as in the intra-node search.
+    if (!data || stores_quant(stmt)) {  // not forwardable
+      return false;                     // return nullptr
     }
     if (!result) {
       result = data;
@@ -524,6 +546,90 @@ Stmt *CFGNode::get_store_forwarding_data(Stmt *var,
   return result;
 }
 
+namespace {
+
+// Whether the iterations of |loop| run one after the other. The loops at the
+// top level of a kernel run in parallel, as offloaded tasks later.
+bool is_serial_loop(Stmt *loop) {
+  if (loop->is<WhileStmt>()) {
+    return true;
+  }
+  auto *range_for = loop->cast<RangeForStmt>();
+  if (!range_for) {
+    return false;
+  }
+  Block *block = loop->parent;
+  const bool at_top_level_of_a_kernel =
+      block->parent_stmt() == nullptr &&
+      dynamic_cast<Function *>(block->parent_callable()) == nullptr;
+  return range_for->strictly_serialized || !at_top_level_of_a_kernel;
+}
+
+bool is_in_serial_loop(Stmt *stmt) {
+  for (Block *block = stmt->parent; block != nullptr;) {
+    Stmt *parent = block->parent_stmt();
+    if (parent == nullptr) {
+      return false;
+    }
+    if (is_serial_loop(parent)) {
+      return true;
+    }
+    block = parent->parent;
+  }
+  return false;
+}
+
+// Whether |stmt| can have another value in another iteration of a serial loop.
+// |known| holds the answers found so far.
+bool varies_in_a_serial_loop(Stmt *stmt,
+                             std::unordered_map<Stmt *, bool> &known) {
+  if (stmt->is<ConstStmt>() || stmt->is<AllocaStmt>() ||
+      stmt->is<AdStackAllocaStmt>() || stmt->is<ArgLoadStmt>()) {
+    return false;
+  }
+  if (auto it = known.find(stmt); it != known.end()) {
+    return it->second;
+  }
+  bool varies;
+  if (auto *index = stmt->cast<LoopIndexStmt>()) {
+    varies = is_serial_loop(index->loop);
+  } else if (!is_in_serial_loop(stmt)) {
+    varies = false;
+  } else if (stmt->is<UnaryOpStmt>() || stmt->is<BinaryOpStmt>() ||
+             stmt->is<TernaryOpStmt>() || stmt->is<MatrixInitStmt>() ||
+             stmt->is<GlobalPtrStmt>() || stmt->is<MatrixOfGlobalPtrStmt>() ||
+             stmt->is<MatrixPtrStmt>() || stmt->is<MatrixOfMatrixPtrStmt>() ||
+             stmt->is<ExternalPtrStmt>() || stmt->is<GlobalTemporaryStmt>() ||
+             stmt->is<ThreadLocalPtrStmt>() || stmt->is<BlockLocalPtrStmt>()) {
+    // These have the same value for the same operands.
+    varies = false;
+    for (int i = 0; i < stmt->num_operands() && !varies; i++) {
+      Stmt *op = stmt->operand(i);
+      varies = op != nullptr && varies_in_a_serial_loop(op, known);
+    }
+  } else {
+    varies = true;
+  }
+  known[stmt] = varies;
+  return varies;
+}
+
+// Removes the addresses that are other places in other iterations. A store to
+// x[i] in this iteration says nothing about x[i] of the one before or after
+// it, although the statement of the address is the same. The alias analysis
+// also compares addresses as of one iteration (x[i] and x[i + 1] differ). That
+// is harmless as long as the address itself stays among the definitions and
+// loads: a changing address must not be removed from them.
+void keep_fixed_addresses(std::unordered_set<Stmt *> &addresses) {
+  std::unordered_map<Stmt *, bool> known;
+  for (auto it = addresses.begin(); it != addresses.end();) {
+    it = varies_in_a_serial_loop(*it, known) ? addresses.erase(it)
+                                             : std::next(it);
+  }
+}
+
+}  // namespace
+
 void CFGNode::reaching_definition_analysis(bool after_lower_access) {
   // Calculate |reach_gen| and |reach_kill|.
   reach_gen.clear();
@@ -549,7 +655,16 @@ void CFGNode::reaching_definition_analysis(bool after_lower_access) {
         reach_kill.insert(data_source_ptr);
       }
     }
+    // A deactivation sets the places of a cell to zero. Which cell is not
+    // known, so it reaches on as a definition without data and kills nothing.
+    if (!after_lower_access && is_deactivation(stmt)) {
+      reach_gen.insert(stmt);
+    }
   }
+  // Within the node the addresses are of one iteration. From here on
+  // |reach_kill| is applied to definitions of other nodes, which can be of
+  // another iteration.
+  keep_fixed_addresses(reach_kill);
 }
 
 bool CFGNode::store_to_load_forwarding(bool after_lower_access,
@@ -578,7 +693,8 @@ bool CFGNode::store_to_load_forwarding(bool after_lower_access,
     }
     // Store-to-load forwarding
     auto stmt = block->statements[i].get();
-    if (irpass::analysis::get_store_destination(stmt).size() > 0) {
+    if (irpass::analysis::get_store_destination(stmt).size() > 0 ||
+        is_deactivation(stmt)) {
       pending_store = stmt;
     }
 
@@ -738,6 +854,11 @@ void CFGNode::live_variable_analysis(bool after_lower_access) {
     // If stmt is a MatrixPtrStmt, the store only partially defines the original
     // address. So it's not safe to fully kill the aliased original address
     // here.
+    if (stmt->is<FuncCallStmt>()) {
+      // The function may store to its destinations or not, so an earlier store
+      // to them can still be read.
+      continue;
+    }
     auto store_ptrs = irpass::analysis::get_store_destination(stmt);
     // TODO: Consider AD-stacks in get_store_destination instead of here
     //  for store-to-load forwarding on AD-stacks
@@ -761,6 +882,9 @@ void CFGNode::live_variable_analysis(bool after_lower_access) {
       }
     }
   }
+  // From here on |live_kill| is applied to loads of other nodes, which can be
+  // of another iteration.
+  keep_fixed_addresses(live_kill);
 }
 
 static void recursive_update_aliased_elements(
@@ -877,16 +1001,27 @@ bool CFGNode::dead_store_elimination(bool after_lower_access) {
   //   MatrixPtrStmt->origin
   std::unordered_map<Stmt *, std::vector<Stmt *>> tensor_to_matrix_ptrs_map;
   std::unordered_map<Stmt *, Stmt *> matrix_ptr_to_tensor_map;
+  // Only addresses into a tensor: the origin can also be the place of the first
+  // component of a field, and then the address need not be a part of it.
+  auto map_element_address = [&](Stmt *ptr) {
+    while (ptr != nullptr && ptr->is<MatrixPtrStmt>() &&
+           matrix_ptr_to_tensor_map.count(ptr) == 0) {
+      auto origin = ptr->as<MatrixPtrStmt>()->origin;
+      if (!origin->ret_type.ptr_removed()->is<TensorType>()) {
+        return;
+      }
+      tensor_to_matrix_ptrs_map[origin].push_back(ptr);
+      matrix_ptr_to_tensor_map[ptr] = origin;
+      ptr = origin;
+    }
+  };
   for (int i = begin_location; i < end_location; i++) {
     auto stmt = block->statements[i].get();
-    if (stmt->is<MatrixPtrStmt>()) {
-      auto origin = stmt->as<MatrixPtrStmt>()->origin;
-      if (tensor_to_matrix_ptrs_map.count(origin) == 0) {
-        tensor_to_matrix_ptrs_map[origin] = {stmt};
-      } else {
-        tensor_to_matrix_ptrs_map[origin].push_back(stmt);
-      }
-      matrix_ptr_to_tensor_map[stmt] = origin;
+    map_element_address(stmt);
+    // The address of an element can come from an earlier node, for example from
+    // before an if. An access through it is an access to the tensor as well.
+    for (int j = 0; j < stmt->num_operands(); j++) {
+      map_element_address(stmt->operand(j));
     }
   }
 
@@ -896,6 +1031,26 @@ bool CFGNode::dead_store_elimination(bool after_lower_access) {
     if (stmt->is<FuncCallStmt>()) {
       killed_in_this_node.clear();
       live_load_in_this_node.clear();
+      // What the function reads is live before the call, also if a later node
+      // overwrites it.
+      for (auto *load_ptr : irpass::analysis::get_load_pointers(stmt)) {
+        update_container_with_alias(tensor_to_matrix_ptrs_map,
+                                    matrix_ptr_to_tensor_map, live_in_this_node,
+                                    load_ptr, false);
+      }
+      continue;
+    }
+    if (is_deactivation(stmt)) {
+      // A load of a place in the deactivated cell after this statement reads
+      // zero, not what a load before it read.
+      for (auto it = live_load_in_this_node.begin();
+           it != live_load_in_this_node.end();) {
+        if (irpass::analysis::may_deactivate(stmt, it->first)) {
+          it = live_load_in_this_node.erase(it);
+        } else {
+          ++it;
+        }
+      }
       continue;
     }
     auto store_ptrs = irpass::analysis::get_store_destination(stmt);
@@ -1014,6 +1169,37 @@ bool CFGNode::dead_store_elimination(bool after_lower_access) {
         }
       }
     }
+    // A load that comes after this store is not a repetition of one that comes
+    // before it. |killed_in_this_node| alone does not tell: a load between
+    // the store and the earlier load removes the store from it, also for the
+    // elements of a loaded tensor, and only statements with a single
+    // destination are entered.
+    for (auto store_ptr : store_ptrs) {
+      auto *component = store_ptr->cast<MatrixPtrStmt>();
+      if (after_lower_access &&
+          !(store_ptr->is<AllocaStmt>() || store_ptr->is<AdStackAllocaStmt>() ||
+            (component && (component->origin->is<AllocaStmt>() ||
+                           component->origin->is<MatrixPtrStmt>())))) {
+        // After lower_access, only loads of local variables and stacks are in
+        // the map.
+        continue;
+      }
+      if (store_ptr->is<AllocaStmt>() &&
+          !store_ptr->ret_type.ptr_removed()->is<TensorType>()) {
+        // A local scalar variable has no other name.
+        live_load_in_this_node.erase(store_ptr);
+        continue;
+      }
+      for (auto it = live_load_in_this_node.begin();
+           it != live_load_in_this_node.end();) {
+        if (irpass::analysis::maybe_same_address(store_ptr, it->first)) {
+          it = live_load_in_this_node.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+
     auto load_ptrs = irpass::analysis::get_load_pointers(stmt);
     if (load_ptrs.size() == 1 && store_ptrs.empty()) {
       // Identical load elimination
@@ -1199,7 +1385,7 @@ void ControlFlowGraph::reaching_definition_analysis(bool after_lower_access) {
         // A global pointer that may contain some data before this kernel.
         nodes[start_node]->reach_gen.insert(stmt);
       } else if (auto func_call = stmt->cast<FuncCallStmt>()) {
-        const auto &dests = func_call->func->store_dests;
+        const auto &dests = func_call->func->stored_places.pointers();
         nodes[start_node]->reach_gen.insert(dests.begin(), dests.end());
       }
     }
@@ -1232,7 +1418,10 @@ void ControlFlowGraph::reaching_definition_analysis(bool after_lower_access) {
     for (auto stmt : now->reach_in) {
       auto store_ptrs = irpass::analysis::get_store_destination(stmt);
       bool killed;
-      if (store_ptrs.empty()) {  // the case of a global pointer
+      if (is_deactivation(stmt)) {
+        // No store definitely writes the cell that it deactivated.
+        killed = false;
+      } else if (store_ptrs.empty()) {  // the case of a global pointer
         killed = now->reach_kill_variable(stmt);
       } else {
         killed = true;

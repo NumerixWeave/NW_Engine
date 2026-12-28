@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 from taichi.lang.matrix import Matrix
 from taichi.lang.util import in_python_scope, python_scope
 import numpy as np
@@ -318,7 +319,7 @@ class ArgPackType(CompoundType):
             elif isinstance(dtype, texture_type.TextureType):
                 self.members[k] = dtype
             else:
-                dtype = cook_dtype(dtype)
+                dtype = primitive_types.canonical_type(cook_dtype(dtype))
                 self.members[k] = dtype
                 elements.append([dtype, k])
         if len(elements) == 0:

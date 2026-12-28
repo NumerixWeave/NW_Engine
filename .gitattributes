@@ -1,0 +1,4 @@
+# Lists to which branches append lines: keep the lines of both sides.
+python/taichi/nw/_native_order.py merge=union
+taichi/inc/nw_generated_ops.inc.h merge=union
+taichi/runtime/llvm/runtime_module/nw_generated/list.h merge=union

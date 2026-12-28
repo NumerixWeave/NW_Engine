@@ -120,3 +120,78 @@ def test_cache_repair(tmp_path, arch, damage, monkeypatch, capfd):
     assert set(tmp_path.glob("*.tic")) == files
     assert "Cache kernel '" not in log
     assert all(f.stat().st_mtime_ns == OLD_MTIME_NS for f in files)
+
+
+@pytest.fixture
+def cpu_cache_run(monkeypatch, capfd):
+    """Runs kernels in a fresh process and returns its log."""
+    if ti.cpu not in test_utils.expected_archs():
+        pytest.skip("CPU backend not selected")
+    for name in (
+        "TI_ARCH",
+        "TI_OFFLINE_CACHE",
+        "TI_OFFLINE_CACHE_FILE_PATH",
+        "TI_OFFLINE_CACHE_LOCK_TIMEOUT_MS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TI_LOG_LEVEL", "debug")
+    monkeypatch.setenv("TI_OFFLINE_CACHE_CLEANING_POLICY", "lru")
+    ctx = multiprocessing.get_context("spawn")
+
+    def run(cache, kernels):
+        _run_processes([ctx.Process(target=_run, args=("cpu", cache, kernels))])
+        out, err = capfd.readouterr()
+        return out + err
+
+    return run
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX path errors")
+@pytest.mark.parametrize("obstacle", ["file", "loop"])
+def test_cache_directory_cannot_be_created(tmp_path, obstacle, cpu_cache_run):
+    # Neither obstacle depends on permissions, which root ignores.
+    blocked = tmp_path / "blocked"
+    if obstacle == "file":
+        blocked.write_bytes(b"not a directory")
+    else:
+        blocked.symlink_to(blocked)
+    cache = blocked / "cache"
+    # The child exits with an error if ti.reset() raises.
+    log = cpu_cache_run(cache, ["triple"])
+    assert re.search(rf"Could not create {re.escape(str(cache))}: .*were not written", log), log
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes and symlinks")
+@pytest.mark.parametrize("obstacle", ["mode", "loop"])
+def test_unreadable_index_is_kept(tmp_path, obstacle, cpu_cache_run):
+    if obstacle == "mode" and os.geteuid() == 0:
+        pytest.skip("root reads files of any mode")
+    cpu_cache_run(tmp_path, ["triple"])
+    index = tmp_path / "ticache.tcb"
+    saved = tmp_path / "saved.tcb"
+    contents = index.read_bytes()
+    entries = {path: path.read_bytes() for path in tmp_path.glob("*.tic")}
+    assert entries
+
+    if obstacle == "mode":
+        # Write-only: a writer could replace the index but cannot merge with it.
+        index.chmod(0o200)
+    else:
+        index.rename(saved)
+        index.symlink_to(index)
+    log = cpu_cache_run(tmp_path, ["square"])
+    assert re.search(rf"Could not read {re.escape(str(index))}\. .*were not written", log), log
+    if obstacle == "mode":
+        index.chmod(0o600)
+    else:
+        assert index.is_symlink()
+        saved.replace(index)
+    assert index.read_bytes() == contents
+    assert {path: path.read_bytes() for path in tmp_path.glob("*.tic")} == entries
+
+    # Once the index is readable again, its entries are hits and new ones join.
+    log = cpu_cache_run(tmp_path, ["triple", "square"])
+    assert re.search(r"Create kernel 'triple[^']*' from cache", log), log
+    assert re.search(r"Cache kernel 'square[^']*'", log), log
+    log = cpu_cache_run(tmp_path, ["triple", "square"])
+    assert "Cache kernel '" not in log

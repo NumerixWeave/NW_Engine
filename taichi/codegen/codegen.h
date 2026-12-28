@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 // Driver class for kernel code generators.
 
 #pragma once
@@ -67,7 +69,9 @@ class KernelCodeGen {
   }
 
  protected:
-  virtual void optimize_module(llvm::Module *module) {
+  // Optimises the linked module of a kernel. An override may replace the
+  // module.
+  virtual void optimize_module(std::unique_ptr<llvm::Module> &module) {
   }
 #endif
 

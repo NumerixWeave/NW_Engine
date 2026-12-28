@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 # pylint: disable=W0622
 """
 Math functions for glsl-like functions and other stuff.
@@ -29,7 +30,7 @@ from taichi.lang.ops import (
     erfc,
 )
 from taichi.types import matrix, template, vector
-from taichi.types.primitive_types import f64, u32, u64
+from taichi.types.primitive_types import f16, f64, u16, u32, u64
 
 cfg = impl.default_cfg
 
@@ -760,6 +761,9 @@ def isinf(x):
     if static(ftype == f64):
         y = ops.bit_cast(fx, u64)
         return (ops.cast(y >> 32, u32) & 0x7FFFFFFF) == 0x7FF00000 and (ops.cast(y, u32) == 0)
+    if static(ftype == f16):
+        y = ops.bit_cast(fx, u16)
+        return (y & 0x7FFF) == 0x7C00
 
     y = ops.bit_cast(fx, u32)
     return (y & 0x7FFFFFFF) == 0x7F800000
@@ -786,6 +790,9 @@ def isnan(x):
     if static(ftype == f64):
         y = ops.bit_cast(fx, u64)
         return (ops.cast(y >> 32, u32) & 0x7FFFFFFF) + (ops.cast(y, u32) != 0) > 0x7FF00000
+    if static(ftype == f16):
+        y = ops.bit_cast(fx, u16)
+        return (y & 0x7FFF) > 0x7C00
 
     y = ops.bit_cast(fx, u32)
     return (y & 0x7FFFFFFF) > 0x7F800000

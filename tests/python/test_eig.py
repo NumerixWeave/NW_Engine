@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import numpy as np
 import pytest
 
@@ -121,7 +122,8 @@ def _test_sym_eig3x3(dt, a00):
     tol = 1e-5 if dt == ti.f32 else 1e-12
     dtype = np.float32 if dt == ti.f32 else np.float64
 
-    eigen_solve()
+    with pytest.warns(DeprecationWarning, match="ti.nw.spectral.sym_eig3"):
+        eigen_solve()
     v_np, w_np = np.linalg.eig(A.to_numpy().astype(dtype))
     v_ti = v.to_numpy().astype(dtype)
     w_ti = w.to_numpy().astype(dtype)
@@ -151,7 +153,8 @@ def _test_sym_eig3x3_identity(dt):
     tol = 1e-5 if dt == ti.f32 else 1e-12
     dtype = np.float32 if dt == ti.f32 else np.float64
 
-    eigen_solve()
+    with pytest.warns(DeprecationWarning, match="ti.nw.spectral.sym_eig3"):
+        eigen_solve()
     v_np, w_np = np.linalg.eig(A.to_numpy().astype(dtype))
     v_ti = v.to_numpy().astype(dtype)
     w_ti = w.to_numpy().astype(dtype)

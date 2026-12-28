@@ -77,12 +77,45 @@ int read_emitted_compute_capability(int device_cc, int cc_major, int cc_minor) {
       value);
 }
 
+// Returns the value of a diagnostic on/off switch of the CUDA optimisation
+// pipeline: `fallback` when the variable is unset or empty, otherwise "0" or
+// "1". Any other value is an error, for the same reason as a bad target: a
+// measurement must not report a setting that was not used.
+bool read_pipeline_switch(const char *name, bool fallback) {
+  const char *env = std::getenv(name);
+  if (env == nullptr || env[0] == '\0') {
+    return fallback;
+  }
+  const std::string value(env);
+  if (value != "0" && value != "1") {
+    TI_ERROR(
+        "{}='{}' is not accepted: expected 0 or 1. Leave it unset or empty "
+        "for the default ({}).",
+        name, value, fallback ? 1 : 0);
+  }
+  const bool on = value == "1";
+  TI_INFO("{}: CUDA optimisation pipeline option set to {}", name,
+          on ? 1 : 0);
+  return on;
+}
+
 }  // namespace
 
 CUDAContext::CUDAContext()
     : profiler_(nullptr),
       driver_(CUDADriver::get_instance_without_context()),
       stream_(nullptr) {
+  // The pipeline switches are read before any CUDA call, so that an invalid
+  // value raises without having initialized the driver or retained the
+  // primary context. Loop unrolling is on by default: Taichi lowers a
+  // non-static `for i in range(n)` over a local vector or matrix to a loop
+  // that indexes a local array with the loop variable, and on CUDA such an
+  // array can only be promoted to registers once the loop is fully unrolled;
+  // rolled, it stays in per-thread local memory. SLP vectorisation keeps its
+  // default (on).
+  loop_unroll_ = read_pipeline_switch("TI_NW_CUDA_LOOP_UNROLL", true);
+  slp_vectorize_ = read_pipeline_switch("TI_NW_CUDA_SLP", true);
+
   // CUDA initialization
   dev_count_ = 0;
   driver_.init(0);

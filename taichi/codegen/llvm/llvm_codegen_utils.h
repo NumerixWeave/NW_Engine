@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
 
 #include "llvm/ADT/APFloat.h"
@@ -84,6 +86,17 @@ class LLVMModuleBuilder {
   llvm::Value *create_entry_block_alloca(DataType dt) {
     auto type = tlctx->get_data_type(dt);
     return create_entry_block_alloca(type);
+  }
+
+  // Fields and arrays align a matrix to its component. LLVM assumes the
+  // alignment of the whole vector unless the load or store says otherwise.
+  template <typename Access>
+  static Access *align_to_component(Access *access, llvm::Type *type) {
+    if (auto *vector = llvm::dyn_cast<llvm::FixedVectorType>(type)) {
+      const uint64_t bits = vector->getScalarSizeInBits();
+      access->setAlignment(llvm::Align(bits < 8 ? 1 : bits / 8));
+    }
+    return access;
   }
 
   llvm::Type *get_runtime_type(const std::string &name) {

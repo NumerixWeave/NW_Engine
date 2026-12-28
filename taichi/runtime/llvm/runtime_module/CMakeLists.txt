@@ -3,8 +3,9 @@
 
 # ./taichi/runtime/llvm/runtime_module/CMakeLists.txt
 
-function(COMPILE_LLVM_RUNTIME rtm_arch)
-    message(STATUS "Compiling LLVM byte code file for arch ${rtm_arch}")
+# Compiles ${unit}.cpp to ${unit}_${rtm_arch}.bc and installs it.
+function(COMPILE_LLVM_RUNTIME unit rtm_arch)
+    message(STATUS "Compiling LLVM byte code file ${unit} for arch ${rtm_arch}")
     # Keep this for now, as .bc need to be generated.
     set(ARM_ATOMIC_FLAGS "")
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND rtm_arch STREQUAL "arm64")
@@ -12,14 +13,14 @@ function(COMPILE_LLVM_RUNTIME rtm_arch)
         set(ARM_ATOMIC_FLAGS -mno-outline-atomics)
     endif()
     add_custom_target(
-            "generate_llvm_runtime_${rtm_arch}"
-            COMMAND ${CLANG_EXECUTABLE} ${CLANG_OSX_FLAGS} ${ARM_ATOMIC_FLAGS} -c runtime.cpp -o "runtime_${rtm_arch}.bc" -fno-exceptions -emit-llvm -std=c++17 -D "ARCH_${rtm_arch}" -I ${PROJECT_SOURCE_DIR} -stdlib=libc++;
+            "generate_llvm_${unit}_${rtm_arch}"
+            COMMAND ${CLANG_EXECUTABLE} ${CLANG_OSX_FLAGS} ${ARM_ATOMIC_FLAGS} -c "${unit}.cpp" -o "${unit}_${rtm_arch}.bc" -fno-exceptions -emit-llvm -std=c++17 -D "ARCH_${rtm_arch}" -I ${PROJECT_SOURCE_DIR} -I "${CMAKE_BINARY_DIR}/nw_generated" -stdlib=libc++;
             # TODO, it's better to avoid polluting the source dir, keep in build
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    # target_compile_options("generate_llvm_runtime_${rtm_arch}" PRIVATE "-stdlib=libc++")
-    add_dependencies(${CORE_LIBRARY_NAME} "generate_llvm_runtime_${rtm_arch}")
-    install(FILES "${CMAKE_SOURCE_DIR}/taichi/runtime/llvm/runtime_module/runtime_${arch}.bc" DESTINATION ${CMAKE_INSTALL_PREFIX}/python/taichi/_lib/runtime)
+    # target_compile_options("generate_llvm_${unit}_${rtm_arch}" PRIVATE "-stdlib=libc++")
+    add_dependencies(${CORE_LIBRARY_NAME} "generate_llvm_${unit}_${rtm_arch}")
+    install(FILES "${CMAKE_SOURCE_DIR}/taichi/runtime/llvm/runtime_module/${unit}_${rtm_arch}.bc" DESTINATION ${CMAKE_INSTALL_PREFIX}/python/taichi/_lib/runtime)
 
 endfunction()
 
@@ -36,7 +37,14 @@ endfunction()
 
 # Build llvm-runtime for host arch and cuda (if available)
 foreach(arch IN LISTS HOST_ARCH CUDA_ARCH DX12_ARCH AMDGPU_ARCH)
-    compile_llvm_runtime(${arch})
+    compile_llvm_runtime(runtime ${arch})
+endforeach()
+
+# The native ti.nw bodies, for the backends that have them. The engine opens
+# this file only for a kernel that calls one. nw_generated/ of the build
+# directory holds the hash of their source.
+foreach(arch IN LISTS HOST_ARCH CUDA_ARCH)
+    compile_llvm_runtime(runtime_nw ${arch})
 endforeach()
 
 # You can implement hand-written CUDA Kernels in cuda_runtime.cu and then

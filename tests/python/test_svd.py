@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import numpy as np
 import pytest
 
@@ -49,7 +50,11 @@ def _test_svd(dt, n):
     else:
         A[None] = [[1, 1], [2, 3]]
 
-    run()
+    if n == 3:
+        with pytest.warns(DeprecationWarning, match="ti.nw.spectral.svd3"):
+            run()
+    else:
+        run()
 
     tol = 1e-5 if dt == ti.f32 else 1e-12
 
@@ -85,5 +90,6 @@ def test_transpose_no_loop():
     def run():
         U[None], sigma[None], V[None] = ti.svd(A[None])
 
-    run()
+    with pytest.warns(DeprecationWarning, match="ti.nw.spectral.svd3"):
+        run()
     # As long as it passes compilation we are good

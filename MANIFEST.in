@@ -1,4 +1,6 @@
 include python/taichi/*.md
+include python/taichi/nw/env_definition.json
+include python/taichi/nw/env_check.sh
 recursive-include python/taichi/assets *
 recursive-include python/taichi/examples *.py
 include python/taichi/examples/autodiff/diff_sph/fc1_pretrained.pkl

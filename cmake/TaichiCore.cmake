@@ -158,12 +158,28 @@ target_include_directories(${CORE_LIBRARY_NAME} PRIVATE external/FP16/include)
 # The SHA-256 of the native tensor-operation bodies is compiled into the core
 # library (taichi/ir/nw_tensor_ops.cpp) and becomes part of the offline-cache
 # key of every kernel that calls them, so a changed body invalidates those
-# cached kernels. Editing the bodies re-runs the configure step.
-set(TI_NW_NATIVE_BODY_SOURCE
-    "${CMAKE_SOURCE_DIR}/taichi/runtime/llvm/runtime_module/nw_tensor_ops.h")
-file(SHA256 "${TI_NW_NATIVE_BODY_SOURCE}" TI_NW_NATIVE_BODY_SHA256)
+# cached kernels, and into their bitcode file, which the engine compares with
+# it. The sources are nw_tensor_ops.h, runtime_nw.cpp and the generated files
+# of nw_generated/ in the order of their names; the value is the SHA-256 of
+# their SHA-256 digests written one after the other. Editing a body, or
+# adding one, re-runs the configure step.
+set(TI_NW_RUNTIME_MODULE_DIR
+    "${CMAKE_SOURCE_DIR}/taichi/runtime/llvm/runtime_module")
+file(GLOB TI_NW_GENERATED_BODY_SOURCES CONFIGURE_DEPENDS
+    "${TI_NW_RUNTIME_MODULE_DIR}/nw_generated/*.h")
+list(SORT TI_NW_GENERATED_BODY_SOURCES)
+set(TI_NW_NATIVE_BODY_SOURCES
+    "${TI_NW_RUNTIME_MODULE_DIR}/nw_tensor_ops.h"
+    "${TI_NW_RUNTIME_MODULE_DIR}/runtime_nw.cpp"
+    ${TI_NW_GENERATED_BODY_SOURCES})
+set(TI_NW_NATIVE_BODY_DIGESTS "")
+foreach(TI_NW_NATIVE_BODY_SOURCE ${TI_NW_NATIVE_BODY_SOURCES})
+  file(SHA256 "${TI_NW_NATIVE_BODY_SOURCE}" TI_NW_NATIVE_BODY_DIGEST)
+  string(APPEND TI_NW_NATIVE_BODY_DIGESTS "${TI_NW_NATIVE_BODY_DIGEST}")
+endforeach()
+string(SHA256 TI_NW_NATIVE_BODY_SHA256 "${TI_NW_NATIVE_BODY_DIGESTS}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${TI_NW_NATIVE_BODY_SOURCE}")
+    ${TI_NW_NATIVE_BODY_SOURCES})
 configure_file(cmake/nw_native_body_hash.h.in
     "${CMAKE_BINARY_DIR}/nw_generated/taichi/ir/nw_native_body_hash.h")
 target_include_directories(${CORE_LIBRARY_NAME} PRIVATE

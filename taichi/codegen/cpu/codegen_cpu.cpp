@@ -26,6 +26,8 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 
 namespace taichi::lang {
 
@@ -237,6 +239,95 @@ static llvm::Triple get_host_target_triple() {
 }  // namespace
 
 #ifdef TI_WITH_LLVM
+// Runs the O3 pipeline of CPU kernels, with or without SLP vectorization.
+static void run_cpu_module_pipeline(llvm::Module &module,
+                                    llvm::TargetMachine &target_machine,
+                                    bool slp_vectorization) {
+  // Create the new analysis manager
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+
+  // Create the new pass builder
+  llvm::PipelineTuningOptions PTO;
+  PTO.LoopInterleaving = true;
+  PTO.LoopVectorization = true;
+  PTO.SLPVectorization = slp_vectorization;
+  PTO.LoopUnrolling = true;
+  PTO.ForgetAllSCEVInLoopUnroll = true;
+
+  llvm::PassBuilder PB(&target_machine, PTO);
+
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  target_machine.registerPassBuilderCallbacks(PB);
+
+  llvm::ModulePassManager MPM =
+      PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+
+  {
+    TI_PROFILER("llvm_module_pass");
+    MPM.run(module, MAM);
+  }
+}
+
+int optimize_cpu_module(std::unique_ptr<llvm::Module> &module,
+                        llvm::TargetMachine &target_machine) {
+  module->setTargetTriple(target_machine.getTargetTriple());
+  module->setDataLayout(target_machine.createDataLayout());
+
+  // The SLP vectorizer of LLVM 22 can return a module in which a use comes
+  // before its definition (x86-64 with AVX-512). The input is kept as
+  // bitcode so that it can be optimised again without SLP vectorization.
+  // Writing bitcode costs less time than CloneModule and holds less memory
+  // during the pipeline; it is read back only when the result is broken.
+  llvm::SmallVector<char, 0> input_bitcode;
+  {
+    llvm::raw_svector_ostream stream(input_bitcode);
+    llvm::WriteBitcodeToFile(*module, stream,
+                             /*ShouldPreserveUseListOrder=*/true);
+  }
+
+  run_cpu_module_pipeline(*module, target_machine, /*slp_vectorization=*/true);
+
+  std::string verifier_message;
+  llvm::raw_string_ostream verifier_stream(verifier_message);
+  if (!llvm::verifyModule(*module, &verifier_stream)) {
+    return 1;
+  }
+  verifier_stream.flush();
+  TI_DEBUG(
+      "LLVM returned a broken module for the CPU ({}); optimising it again "
+      "without SLP vectorization",
+      verifier_message.substr(0, verifier_message.find('\n')));
+
+  // Read back in the same context. Identified struct types get new names
+  // there (a numeric suffix), which does not change the code.
+  auto input = llvm::parseBitcodeFile(
+      llvm::MemoryBufferRef(
+          llvm::StringRef(input_bitcode.data(), input_bitcode.size()),
+          module->getModuleIdentifier()),
+      module->getContext());
+  if (!input) {
+    TI_ERROR("Cannot read back the CPU module: {}",
+             llvm::toString(input.takeError()));
+  }
+  module = std::move(*input);
+  run_cpu_module_pipeline(*module, target_machine,
+                          /*slp_vectorization=*/false);
+
+  if (llvm::verifyModule(*module, &llvm::errs())) {
+    module->print(llvm::errs(), nullptr);
+    TI_ERROR("LLVM Module broken");
+  }
+  return 2;
+}
+
 LLVMCompiledTask KernelCodeGenCPU::compile_task(
     int task_codegen_id,
     const CompileConfig &config,
@@ -247,7 +338,7 @@ LLVMCompiledTask KernelCodeGenCPU::compile_task(
   return gen.run_compilation();
 }
 
-void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
+void KernelCodeGenCPU::optimize_module(std::unique_ptr<llvm::Module> &module) {
   TI_AUTO_PROF
   const auto &compile_config = get_compile_config();
   auto triple = get_host_target_triple();
@@ -288,45 +379,7 @@ void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
                                   opt_level));
   TI_ERROR_UNLESS(target_machine.get(), "Could not allocate target machine!");
 
-  module->setTargetTriple(triple);
-  module->setDataLayout(target_machine->createDataLayout());
-
-  // Create the new analysis manager
-  llvm::LoopAnalysisManager LAM;
-  llvm::FunctionAnalysisManager FAM;
-  llvm::CGSCCAnalysisManager CGAM;
-  llvm::ModuleAnalysisManager MAM;
-
-  // Create the new pass builder
-  llvm::PipelineTuningOptions PTO;
-  PTO.LoopInterleaving = true;
-  PTO.LoopVectorization = true;
-  PTO.SLPVectorization = true;
-  PTO.LoopUnrolling = true;
-  PTO.ForgetAllSCEVInLoopUnroll = true;
-
-  llvm::PassBuilder PB(target_machine.get(), PTO);
-
-  PB.registerModuleAnalyses(MAM);
-  PB.registerCGSCCAnalyses(CGAM);
-  PB.registerFunctionAnalyses(FAM);
-  PB.registerLoopAnalyses(LAM);
-  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-
-  target_machine->registerPassBuilderCallbacks(PB);
-
-  llvm::ModulePassManager MPM =
-      PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
-
-  {
-    TI_PROFILER("llvm_module_pass");
-    MPM.run(*module, MAM);
-  }
-
-  if (llvm::verifyModule(*module, &llvm::errs())) {
-    module->print(llvm::errs(), nullptr);
-    TI_ERROR("LLVM Module broken");
-  }
+  optimize_cpu_module(module, *target_machine);
 
   if (compile_config.print_kernel_asm) {
     llvm::SmallString<8> outstr;
@@ -360,13 +413,13 @@ void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
   if (compile_config.print_kernel_llvm_ir_optimized) {
     if (false) {
       TI_INFO("Functions with > 100 instructions in optimized LLVM IR:");
-      TaichiLLVMContext::print_huge_functions(module);
+      TaichiLLVMContext::print_huge_functions(module.get());
     }
 
     static FileSequenceWriter writer(
         "taichi_kernel_cpu_llvm_ir_optimized_{:04d}.ll",
         "optimized LLVM IR (CPU)");
-    writer.write(module);
+    writer.write(module.get());
   }
 }
 #endif  // TI_WITH_LLVM

@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 // TODO: gradually cppize statements.h
 #include "taichi/ir/statements.h"
 #include "taichi/util/bit.h"
@@ -308,7 +310,29 @@ stmt_refs FuncCallStmt::get_store_destination() const {
       ret.push_back(arg);
     }
   }
-  ret.insert(ret.end(), func->store_dests.begin(), func->store_dests.end());
+  const auto &places = func->stored_places.pointers();
+  ret.insert(ret.end(), places.begin(), places.end());
+  return ret;
+}
+
+stmt_refs FuncCallStmt::get_load_pointers() const {
+  std::vector<Stmt *> ret;
+  for (auto *arg : args) {
+    Stmt *ptr = arg;
+    if (auto *ref = arg->cast<ReferenceStmt>()) {
+      ptr = ref->var;
+    } else if (!arg->ret_type.is_pointer()) {
+      continue;
+    }
+    ret.push_back(ptr);
+    // A store to a whole variable finds a loaded component only through the
+    // origin.
+    if (auto *component = ptr->cast<MatrixPtrStmt>()) {
+      ret.push_back(component->origin);
+    }
+  }
+  const auto &places = func->loaded_places.pointers();
+  ret.insert(ret.end(), places.begin(), places.end());
   return ret;
 }
 
@@ -395,6 +419,8 @@ std::unique_ptr<Stmt> OffloadedStmt::clone() const {
   new_stmt->const_end = const_end;
   new_stmt->begin_value = begin_value;
   new_stmt->end_value = end_value;
+  new_stmt->begin_arg_index = begin_arg_index;
+  new_stmt->end_arg_index = end_arg_index;
   new_stmt->grid_dim = grid_dim;
   new_stmt->block_dim = block_dim;
   new_stmt->reversed = reversed;

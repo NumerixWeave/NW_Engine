@@ -1,3 +1,5 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 import json
 
 import numpy as np
@@ -96,6 +98,16 @@ class MeshReorderedMatrixFieldProxy(MatrixField):
         return Matrix(self._host_access(key))
 
 
+def _name_attribute(mesh_ptr, name, field, needs_grad):
+    """Gives the mesh the name of a placed attribute, for error messages."""
+    named = [(name, field)]
+    if needs_grad:
+        named.append((name + ".grad", field.grad))
+    for member_name, member in named:
+        for var in member._get_field_members():
+            _ti_core.set_attribute_name(mesh_ptr, var.ptr.snode(), member_name)
+
+
 class MeshElementField:
     def __init__(self, mesh_instance, _type, attr_dict, field_dict, g2r_field):
         self.mesh = mesh_instance
@@ -160,6 +172,7 @@ class MeshElementField:
                 impl.root.dense(impl.axes(0), size).place(*grads)
 
         for key, dtype in members.items():
+            _name_attribute(self.mesh.mesh_ptr, key, self.field_dict[key], needs_grad)
             # expose interface
             setattr(MeshElementField, key, property(fget=MeshElementField._make_getter(key)))
 
@@ -295,6 +308,9 @@ class MeshElement:
             if len(grads) > 0:
                 impl.root.dense(impl.axes(0), size).place(*grads)
 
+        for key, field in field_dict.items():
+            _name_attribute(mesh_instance.mesh_ptr, key, field, self.attr_dict[key].needs_grad)
+
         return MeshElementField(mesh_instance, self._type, self.attr_dict, field_dict, g2r_field)
 
 
@@ -374,6 +390,16 @@ class MeshInstance:
         )
 
 
+def _fixed_relation_size(name, entries, elements):
+    """Entries per element of a relation table that stores the same number for every element."""
+    if elements <= 0 or entries < elements or entries % elements:
+        raise ValueError(
+            f"Relation {name} has {entries} entries for {elements} elements. A relation from a higher to a "
+            "lower order needs the same number of entries for every element of every patch."
+        )
+    return entries // elements
+
+
 class MeshMetadata:
     def __init__(self, data):
         self.num_patches = data["num_patches"]
@@ -408,6 +434,15 @@ class MeshMetadata:
                 self.relation_fields[rel_type]["offset"] = impl.field(dtype=u16, shape=len(relation["offset"]))
                 self.relation_fields[rel_type]["patch_offset"] = impl.field(
                     dtype=u32, shape=len(relation["patch_offset"])
+                )
+            else:
+                # Counts the elements of all patches, those owned by another patch included.
+                total = next((e["total_offsets"][-1] for e in data["elements"] if e["order"] == from_order), None)
+                # Without those elements no loop can reach the relation, and its size is not needed.
+                self.relation_fields[rel_type]["size"] = (
+                    None
+                    if total is None
+                    else _fixed_relation_size(f"{from_order}-{to_order}", len(relation["value"]), int(total))
                 )
             self.relation_fields[rel_type]["from_order"] = from_order
             self.relation_fields[rel_type]["to_order"] = to_order
@@ -488,6 +523,9 @@ class MeshBuilder:
                 )
             else:
                 instance.set_relation_fixed(rel_type, metadata.relation_fields[rel_type]["value"])
+                size = metadata.relation_fields[rel_type]["size"]
+                if size is not None:
+                    _ti_core.set_fixed_relation_size(instance.mesh_ptr, rel_type, size)
 
         instance._vert_position = metadata.attrs["x"]
         instance.patcher = metadata.patcher
@@ -504,6 +542,19 @@ class Mesh:
     only available for backends supporting `ti.extension.mesh`.
 
     See more details in https://github.com/taichi-dev/meshtaichi
+
+    Experimental: the metadata may describe other cells, such as hexahedra with
+    eight vertices. The number of entries of a relation from a higher to a lower
+    order (cells to vertices, for example) is the length of its ``value`` table
+    divided by the number of elements of all patches, and must be the same for
+    every element. No loader for such meshes is part of the package; the metadata
+    comes from the caller.
+
+    On CUDA the patch-local cache of a mesh-for must fit the shared memory of one
+    block, 48 KB for the largest patch. It holds the attributes named in
+    :func:`~taichi.lang.misc.mesh_local` and the index map of the elements reached
+    through a relation. The index map, four bytes per element, is cached also
+    without ``mesh_local``. The remedy is smaller patches.
     """
 
     def __init__(self):
@@ -546,6 +597,9 @@ class Mesh:
                 )
             else:
                 instance.set_relation_fixed(rel_type, metadata.relation_fields[rel_type]["value"])
+                size = metadata.relation_fields[rel_type]["size"]
+                if size is not None:
+                    _ti_core.set_fixed_relation_size(instance.mesh_ptr, rel_type, size)
 
         instance._vert_position = metadata.attrs["x"]
         instance.patcher = metadata.patcher

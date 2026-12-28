@@ -505,6 +505,12 @@ def mesh_local(*args):
 
     Related to https://github.com/taichi-dev/taichi/issues/3608
 
+    The cache exists on CUDA only; other backends ignore the hint. It holds scalar
+    attributes: a vector or matrix attribute read or accumulated as a whole through a
+    relation is an error, so place one scalar attribute per component. The attributes
+    of the largest patch and its index maps, which a mesh-for caches also without this
+    hint, must fit in 48 KB of shared memory.
+
     Args:
         *args (List[Attribute]): A list of mesh attributes or fields accessed as attributes.
 

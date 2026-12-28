@@ -21,7 +21,9 @@
 # still `taichi`, and taichi.__version__ reports the upstream Taichi version
 # from version.txt, which identifies the Taichi interface the fork provides.
 
+import ast
 import glob
+import json
 import multiprocessing
 import os
 import platform
@@ -30,10 +32,16 @@ import subprocess
 import sys
 from distutils.command.clean import clean
 from distutils.dir_util import remove_tree
+from pathlib import Path
 
 from setuptools import find_packages
 from skbuild import setup
 from skbuild.command.egg_info import egg_info
+
+try:
+    from skbuild.command.build_py import build_py
+except ImportError:
+    from setuptools.command.build_py import build_py
 
 root_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -81,6 +89,46 @@ print(packages)
 
 # Our python package root dir is python/
 package_dir = "python"
+definition_path = Path("taichi/nw/env_definition.json")
+template = Path(root_dir) / package_dir / definition_path
+env_definition = json.loads(template.read_text(encoding="utf-8"))
+
+
+def source_commit():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root_dir, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def capabilities_version():
+    tree = ast.parse(template.with_name("__init__.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "CAPABILITIES_VERSION" for target in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise ValueError("Missing CAPABILITIES_VERSION in taichi.nw")
+
+
+class BuildPy(build_py):
+    def run(self):
+        super().run()
+        if self.dry_run:
+            return
+        output = Path(self.build_lib) / definition_path
+        if output.resolve() == template.resolve():
+            raise RuntimeError("Environment definition must be staged outside the source package")
+        definition = json.loads(template.read_text(encoding="utf-8"))
+        definition["engine"].update(
+            version=version,
+            taichi_version=get_taichi_version(),
+            commit=source_commit(),
+            capabilities_version=capabilities_version(),
+        )
+        output.write_text(json.dumps(definition, indent=2) + "\n", encoding="utf-8")
 
 
 def remove_tmp(taichi_dir):
@@ -130,7 +178,7 @@ class Clean(clean):
             if os.path.exists(d):
                 remove_tree(d, dry_run=self.dry_run)
         generated_files = ["taichi/common/commit_hash.h", "taichi/common/version.h"]
-        generated_files += glob.glob("taichi/runtime/llvm/runtime_*.bc")
+        generated_files += glob.glob("taichi/runtime/llvm/runtime_module/runtime_*.bc")
         generated_files += glob.glob("python/taichi/_lib/core/*.so")
         generated_files += glob.glob("python/taichi/_lib/core/*.pyd")
         for f in generated_files:
@@ -263,10 +311,7 @@ setup(
     # Wheels are built and tested for CPython 3.12 only.
     python_requires=">=3.12",
     install_requires=[
-        "numpy",
-        "colorama",
-        "dill",
-        "rich",
+        package["name"] + package.get("specifier", "") for package in env_definition["packages"]
     ],
     data_files=[
         (os.path.join("_lib", "runtime"), data_files),
@@ -282,7 +327,7 @@ setup(
     classifiers=classifiers,
     cmake_args=get_cmake_args(),
     cmake_process_manifest_hook=cmake_install_manifest_filter,
-    cmdclass={"egg_info": EggInfo, "clean": Clean},
+    cmdclass={"egg_info": EggInfo, "clean": Clean, "build_py": BuildPy},
     has_ext_modules=lambda: True,
 )
 
