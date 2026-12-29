@@ -1,16 +1,834 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-30)
+
+Changes since 0.1.0. The first part lists faults that gave wrong values without
+an error. An entry says that 0.1.0 has a fault only where that was checked or
+is on record; an entry without this statement does not mean that 0.1.0 is free
+of it. Kernels cached by 0.1.0 are compiled again once.
+
+### Fixed: wrong values
+
+- **Wrong values:** a store to a whole local vector or matrix could be deleted
+  when only its entries were read afterwards and entries had also been read
+  before an `if` or a loop ahead of the store. The entries then kept their old
+  values, without an error. Example: `t = s[0] + s[1]`, then `if t > 1: ...`,
+  then `s = s - c`, then `s[0]`. Stock Taichi 1.7.4 and NW Engine 0.1.0 have
+  the fault too.
+
+- **Wrong values:** in a loop that runs serially, with an `if` or an inner loop
+  between the accesses, the compiler took `x[i]` of one iteration for the same
+  place as `x[i]` of the next one. A load of `x[0]` could give an older value,
+  and a store to `x[1]` that a later iteration reads could be deleted. Parallel
+  loops at the top level of a kernel are not affected. Stock Taichi 1.7.4 and
+  NW Engine 0.1.0 have the fault too.
+
+- **Wrong values:** in a vector or matrix field, a store to `x[i][k]` with a
+  run-time `k` could be deleted when a store to `x[i][0]` followed. Stock
+  Taichi 1.7.4 and NW Engine 0.1.0 have the fault too.
+
+- **Wrong values:** when one array was passed as two arguments of a kernel, the
+  compiler took the two for separate memory. A load through one argument could
+  give the value from before a store through the other, and a store read only
+  through the other could be deleted. Example: `a[0] = 3; b[0] = 4;
+  out[0] = a[0]` gave 3 for `run(x, x, out)`. Two array arguments now count as
+  possibly the same memory. This covers one ndarray passed twice and, on the
+  CPU, one C-contiguous NumPy array or overlapping C-contiguous views of it.
+  On CUDA each NumPy argument is a copy of its own. Not covered: a parallel
+  loop that updates two different views of one buffer, such as `x[:-1]` and
+  `x[1:]`, can still lose updates. Stock Taichi 1.7.4 and NW Engine 0.1.0 have
+  the fault too.
+
+- **Wrong values:** a value stored to a quantised field and loaded after an
+  `if` or a loop could come back without its conversion: storing 233333 to a
+  4-bit signed integer field gave 233333 instead of 5. Stock Taichi 1.7.4 and
+  NW Engine 0.1.0 have the fault too.
+
+- **Wrong values:** sparse fields whose cells a kernel activates or deactivates
+  (pointer and dynamic SNodes). After `ti.deactivate`, a load could still give
+  the old value and a store could be lost, also when a `ti.real_func` or a
+  struct-for deactivated the cell. A load after the store or `append` that
+  activated a cell could repeat a load from before: `y = x[k]`, then
+  `if c: x[k] = 3`, then `z = x[k]` gave 0 for `z`. Such kernels now look the
+  cell up again where it may have changed, which can cost time. Cells deactivated in a real function are now
+  recycled. Stock Taichi 1.7.4 and NW Engine 0.1.0 have these faults too.
+
+- **Wrong values:** kernels that access a whole matrix and its components
+  through different pointers could read an old value, lose a store or an atomic
+  update, or end the process. The fault comes from Taichi 1.7.4. It affected
+  fields, ndarrays and local matrices, for example
+  `x = a[i][0, 0]; a[i] = a[i] + m; y = a[i][0, 0]`. The optimisation passes
+  now treat a matrix and its components as overlapping memory. On CUDA, a task
+  that writes a matrix field only through components no longer reads the field
+  as constant memory. Reductions that add to a 0-D matrix and to one of its
+  components in the same loop keep both sums, and an atomic update of one
+  component activates its sparse cell. Gradients of SOA matrix fields with
+  run-time indices follow the same rules. Affected kernels may keep loads,
+  stores and atomics that were removed before.
+
+- **Wrong values:** a store that only a called real function (`ti.real_func`)
+  reads could be removed when the kernel overwrites it later in another block,
+  and so could a store before a call that may or may not write the same place.
+  Atomic updates now also stay atomic when a real function called in the same
+  loop may store to the same field or ndarray.
+
+- **Wrong values:** `ti.bit_cast` of a constant to a wider type, such as f32 to
+  i64, read undefined bytes on the LLVM backends, so its result could differ
+  between runs. A bit cast between types of different size now raises
+  `TaichiTypeError` when the kernel is compiled, as the documentation already
+  required. Vectors are checked by their component type and quantized fields by
+  their compute type. A cast between `ti.u1` and another type raises the same
+  error.
+
+- **Wrong values:** `ti.bit_cast` of an f16 constant to u16 or i16, or of such
+  a constant to f16, gave wrong bits. The compiler copied those of the f32
+  value in which it keeps an f16 constant.
+
+- **Wrong values:** in f32 on CUDA, operations of `ti.nw.spectral` could return
+  zeros with status 0 for a matrix whose largest entry is above 2^126 (about
+  8.5e37), because the reciprocal used for scaling was flushed to zero. The
+  scaling now holds in the symmetric eigensolvers, SVD, polar decomposition,
+  the normalized eigengap and the Lode angle. Three cases keep the limit, and
+  their documentation states it: the spectral derivatives,
+  `polar3_rotation_jvp`, and the closed-form eigensolvers in their inline form
+  with `fast_math` on. The last case is `sym_eig3` with all default options;
+  `method="jacobi"` or `native=True` avoids it.
+
+- **Inaccurate results with status 0:** `ti.nw.spectral.svd3` and `polar3` lost
+  accuracy for a matrix whose two smaller singular values are both small: when
+  their product is near or below machine epsilon times the square of the
+  largest one (about 2e-16 in f64, 1e-7 in f32). `polar3` could also refuse
+  such a matrix with status 3 although `det F > 0`. NW Engine 0.1.0 has the
+  fault with its default method and with `"qdwh"`, while its documentation
+  promised a few epsilons. Measured in f64 with the same algorithm run in
+  NumPy, with the largest singular value 1:
+
+  | Operation, method | Other singular values | Error of the reconstructed matrix, in epsilons |
+  |---|---|---:|
+  | `svd3`, `"newton"` | 1e-6, 1e-12 | up to 1.8e5 |
+  | `svd3`, `"newton"` | 1e-7, 1e-14 | up to 1.7e6 |
+  | `polar3`, `"newton"` | 1e-12, 1e-12 | up to 5.5e5 |
+  | `polar3`, `"qdwh"` | 1e-10, 1e-10 | up to 3.9e5 |
+
+  With 1e-9 twice, `polar3` refused 17 of 200 matrices, with 1e-10 twice 90 of
+  200. The new default method `"jacobi"` corrects both operations. `"newton"`
+  and `"qdwh"` keep the limit, and their documentation now states it.
+
+- **Wrong values:** `ti.nw.linalg` field operations on a reordered mesh
+  attribute (`place(..., reorder=True)`) with contiguous storage read and wrote
+  it in storage order. They now apply its index map.
+
+- **Wrong values:** with `real_matrix_scalarize=False` (not the default), a
+  component of a matrix field with a constant index other than the first was
+  read and written at the wrong address on the CPU, and stopped with a
+  misaligned address on CUDA.
+
+### Fixed: errors and crashes
+
+- A `ti.func` with an `if`, a loop, a subscript or a local matrix can be called
+  in a `ti.real_func`. Its statements were put into the kernel being compiled
+  instead of the real function, which gave a compiler error, ended the process
+  at the first launch or, in some cases, happened to work. Stock Taichi 1.7.4
+  has the fault too. In 0.1.0 a real function that calls
+  `ti.nw.spectral.sym_eig3` with its default method ends the process. Every
+  `method` of `sym_eig3`, `sym_eigvals3`, `principal_values` and `sym_expm` now
+  works inside a real function.
+
+- With `real_matrix_scalarize=False` (not the default) a kernel that reads or
+  writes a whole matrix of a field or ndarray could end the process on x86-64
+  or stop with a misaligned address on CUDA. The generated code assumed the
+  alignment of the whole matrix, while fields and arrays give that of one
+  component.
+
+- The CPU, CUDA and AMDGPU backends raise an error when a program creates more
+  than 512 live SNode trees. Before, the 513th tree wrote past an array of the
+  runtime and could end the process later. The error states the number of
+  trees, the limit and the remedies. The refused fields stay pending: destroy a
+  tree and use or finalize them again. A tree whose creation fails, for example
+  for lack of memory, no longer uses up the place of a destroyed one.
+
+- Compiling a second kernel that calls the same real function no longer reads
+  freed compiler data, and a bit struct with a member that is not accessed
+  uniquely in a loop no longer risks a crash during compilation.
+
+- An error found while a kernel is compiled in a worker thread is raised as a
+  Python exception from the kernel call. Before, it ended the process
+  (`terminate called`). Other kernels still compile and run afterwards. A real
+  function that failed to compile reports the same error on every later call,
+  from any kernel, as does one compiled inside it; before, a later call could
+  generate code from its unfinished body.
+
+- CPU: on x86-64 processors with AVX-512 (checked for Skylake-SP, Cascade
+  Lake, Ice Lake server, Sapphire Rapids, Zen 4 and Zen 5; not Haswell or
+  Zen 3), some kernels, among them ordinary FEM kernels, failed to compile with
+  `LLVM Module broken` ("Instruction does not dominate all uses!"). The SLP
+  vectorizer of LLVM 22.1.8 returned code that uses a value before defining
+  it. Such a kernel is now optimised again without SLP vectorization, which a
+  debug-level log line records. Kernels that compiled before get the same
+  code. NW Engine 0.1.0 has the fault too.
+
+- `ti.math.isnan` and `ti.math.isinf` support `default_fp=ti.f16`. They cast
+  the f16 value to u32, which is not a valid bit cast.
+
+- Offline cache: a kernel compiled with `debug=True` or
+  `check_out_of_bound=True` no longer reports the name or source line of
+  another kernel. The messages of the run-time checks are part of the compiled
+  code, but the cache key held neither the kernel name nor the source
+  positions, so two kernels with equal bodies shared one entry and the second
+  reported the first. With either option on, the key now holds the kernel name
+  and the source trace of every statement and expression, including those in
+  inlined and real functions. Such a kernel is therefore compiled again when
+  its file is moved, when its lines shift, or when a different number of
+  kernels was declared before it (the kernel name holds that count). Running an
+  unchanged program again still loads its kernels from the cache. Without these
+  options the keys do not change.
+
+- Offline cache: a cache directory that cannot be created, examined or listed
+  no longer raises an error when the program is finalized (for example in
+  `ti.reset()`). If it cannot be created, the engine warns and the compiled
+  kernels are not written. If it cannot be listed, the engine warns and skips
+  the cleaning.
+
+- Offline cache: an index (`ticache.tcb`) that exists but cannot be read is no
+  longer replaced by one without the entries of earlier runs. The engine warns,
+  writes nothing and leaves the cache as it is; the cleaner does the same.
+  Before, an I/O error while reading the index counted as damage, and the
+  cleaner could remove the whole cache. A missing or damaged index is still
+  rebuilt. If an index stays unreadable, correct its permissions or delete it.
+
+- A kernel call frees its launch context and the temporary copies of array
+  arguments when it returns or raises. Each call used to leave a reference
+  cycle that held them until Python's garbage collector ran.
+
+- A data type read from a field, such as `x.dtype`, works wherever `ti.f64` and
+  the others do: as an annotation of a kernel or function argument or result,
+  as the `dtype` of `ti.types.ndarray`, in `ti.types.argpack` and as a cast
+  `x.dtype(1)` in a kernel. It is another Python object than `ti.f64`, and
+  these places compared objects, so they raised `Invalid type annotation` or a
+  similar error, as in Taichi 1.7.4.
+
+- LLVM AOT modules: getting a kernel from a module compiled for another
+  architecture (for example a CUDA module directory opened by a CPU runtime)
+  raises an error that names both. Before, the loader checked the metadata
+  version, the kernel name and the task functions, and labelled the code with
+  the architecture of the running program. The target triple stored in the
+  kernel's LLVM module is compared; a module without one is accepted as before.
+
+- `ti.loop_config(block_dim=...)` raises an error for a negative value on every
+  backend. CUDA, AMDGPU and Vulkan accepted negative multiples of 32.
+
+- CUDA: after a launch, the C++ `LaunchContextBuilder` points at its own host
+  argument and result buffers again, not at freed device buffers.
+
+### Deprecated
+
+- For 3x3 matrices, `ti.sym_eig`, `ti.svd` and `ti.polar_decompose` now emit a
+  DeprecationWarning during compilation. Results and 2x2 calls are unchanged.
+  `ti.sym_eig` can return wrong eigenvectors, in f64 too, for example for a
+  sheared matrix or close eigenvalues; the other two are accurate to about 1e-9
+  in f64. The replacements in `ti.nw.spectral` also report status. `sym_eig3`
+  returns a struct with ascending eigenvalues, `svd3` returns descending
+  non-negative singular values as a vector, and the default `polar3` requires
+  det(F) > 0.
 
 ### Changed
 
+- `ti.nw.spectral.svd3` and `polar3` use `method="jacobi"`, one-sided Jacobi
+  rotations, by default instead of `"newton"` (capability versions 82 to 85).
+  This corrects the loss of accuracy described under "Fixed: wrong values".
+  Pass `method="newton"` for the previous results, with that fault.
+  - `svd3` keeps its accuracy when the singular values differ hugely in size,
+    and it is faster: for 262,144 matrices on a GB10 1.84 instead of 8.01 ms on
+    CUDA and 14.9 instead of 62.5 ms on the ARM64 CPU in f64, 0.18 instead of
+    0.30 and 12.1 instead of 46.5 ms in f32. The signs of the columns of `U`
+    and `V` and the last digits can differ from before; for the matrices with
+    two small singular values more than the last digits differ. A finite matrix
+    always has status 0, also when a singular value is too large for the type
+    and comes back infinite.
+  - `polar3` still requires `det F > 0`, but no longer refuses valid matrices
+    with two small singular values. It returns status 3 when the smallest
+    singular value is at or below machine epsilon times the largest entry.
+
+- A matrix argument of a `ti.func`, and a matrix assigned to a new name, is no
+  longer copied where the copy is only read and the original does not change
+  before the last read. This holds for indexed reads, also with run-time
+  indices, in kernels and real functions. Such kernels compile and can run
+  faster; a few run slightly slower (3.7 % in one large kernel on a GB10). The
+  operations are the same; with `fast_math` the last digits can differ. The
+  copy is kept in the gradient kernels of `ti.ad`, for a variable declared
+  outside a parallel loop and copied inside it, and where a copy is read
+  through a swizzle or a slice.
+
+- CUDA: the LLVM optimisation pipeline unrolls loops again (`LoopUnrolling` on,
+  as in stock Taichi 1.7.4; nw-engine 0.1.0 had it off). Loops that are not
+  `ti.static` over small local vectors and matrices, indexed by the loop
+  variable, stayed rolled in 0.1.0, which kept those values in per-thread local
+  memory (see `BUILD.md`). Explicit KKS, 400^3, f64, one A100, ms per step in
+  two passes:
+
+  | Engine | ms per step |
+  |---|---:|
+  | stock Taichi 1.7.4 | 61.8 / 61.5 |
+  | nw-engine 0.1.0 | 116.5 / 116.2 |
+  | this change | 64.4 / 64.3 |
+  | this change, `TI_NW_CUDA_LOOP_UNROLL=0` | 116.5 / 116.4 |
+
+  On a GB10 at 224^3 the step went from 126 to 95 ms. The first step, which
+  includes compilation, is unchanged (14.8 s).
+
+- New diagnostic switches `TI_NW_CUDA_LOOP_UNROLL` and `TI_NW_CUDA_SLP`
+  override loop unrolling and SLP vectorisation in the CUDA pipeline: `0` or
+  `1`; unset or empty selects the default (on); any other value raises an error
+  naming the variable when CUDA is initialized, before the CUDA context is
+  retained. SLP on or off made no difference on the KKS case above.
+  `ti._lib.core.nw_cuda_pipeline()` reports the settings in use (see
+  `BUILD.md`). Both settings are part of the offline-cache key and of the
+  cached-PTX stamp, so CUDA kernels cached by 0.1.0 are compiled again.
+
+- CUDA: every loop of the native bodies of `ti.nw` is marked either for full
+  unrolling or to stay rolled, so neither the unrolling switch nor the
+  unroller's size thresholds change their code. The full and mode-2 four-leg
+  transforms, the elimination of the LU factorization and the forms for a
+  run-time order of Cholesky and of the bounded symmetric eigenvalues and least
+  squares stay rolled, as in 0.1.0.
+
+- CUDA: a parallel `range` loop whose bounds are known only at launch is
+  launched on as many blocks as its length needs, as a loop with constant
+  bounds already was, instead of on the full grid. This shortens short loops,
+  reductions above all, since every launched thread adds its partial result to
+  the total. It applies when each bound is a constant, an `i32` scalar argument
+  or one axis of the shape of an array argument (NumPy array, ndarray, tensor
+  or field view); a loop over a 1-D array argument is included. Any other bound
+  (a product of axes, as in a loop over an array of two or more dimensions, an
+  expression, `ti.ndrange` of a run-time length, a value read from a field, a
+  scalar member of an argument pack) keeps the full grid, and so do kernels of
+  LLVM AOT modules, whose file layout is unchanged. The choice does not depend
+  on `advanced_optimization`. The bounds are stored with the cached kernel; the
+  offline-cache metadata format stays 2. A CPU, CUDA or AMDGPU kernel file
+  without them is rejected when it is read, and that kernel is compiled again.
+  Measured on a GB10 (CUDA, plain Taichi reduction over 1,000 entries,
+  microseconds per call, before / after): f64 with a run-time bound 399.5 /
+  21.8 (25.7 with a constant bound), array views with a run-time bound 399.6 /
+  25.8.
+
+- CUDA: sums, minima and maxima of a parallel loop in `f64`, `i64` and `u64`
+  combine the partial results of the 32 threads of a warp before the atomic
+  operation on the result, as `f32` and `i32` already did, instead of doing one
+  atomic operation per thread. It applies to scalar results that Taichi reduces
+  per thread (a local variable or a 0-D field). Integer results and all minima
+  and maxima are unchanged; the order of the additions of an `f64` sum differs,
+  and was not fixed before. Where fewer than 32 threads of a warp are active,
+  as with a `block_dim` below 32, every thread still does its own atomic
+  operation. Reductions into vectors and matrices are not combined, in any
+  type. Before this change, dot product in a plain Taichi kernel: 1,000,000
+  entries, 0.09 ms in `f32` and 2.0 ms in `f64` on an A100, 0.19 and 0.60 ms on
+  a GB10; 262,144 entries, 18 and 355 microseconds on a GB10. Plain kernels
+  over 1,000,000 entries on a GB10, microseconds before / after: `f64` dot
+  399.5 / 22.8, `f64` norm 397.8 / 21.8, dot of `f64` 3-vectors 512.4 / 190.8,
+  of `f64` 6-vectors 601.8 / 586.8; `f32` dot unchanged at 20.8. Not measured
+  on the A100 with the change.
+
+- On CUDA, `i32` minima and maxima that Taichi reduces per thread (a local
+  variable or a 0-D field) end with one hardware atomic instruction per warp,
+  as in `i64`, not with a compare-and-swap loop. `ti.nw.linalg.max_abs_into`
+  and `status_stats_into` use them for `f32` data. Results do not change. The
+  speed was not measured with the change.
+
+- CUDA: kernel launches keep one device buffer for their arguments and results.
+  Each launch took them from the CUDA memory pool that also holds the fields.
+  When the fields filled the pool and it held more than 128 MiB, every launch
+  followed by a synchronization made the driver map and release memory: on an
+  A100, kernels over 128 MiB to 1.8 GiB of fields took 1.2 to 5 milliseconds
+  longer per call. The time was not measured with the change. A launch that is
+  given a host array still takes its device copy from the pool.
+
+- CUDA: a kernel launch no longer asks the driver for the function of each of
+  its tasks. Repeated launches use the handle kept from the first lookup. On an
+  A100 the lookups took 1.6 of the 19.4 microseconds of a two-task launch; the
+  time was not measured with the change. Results do not change. The profiler
+  scope `cuda_module_get_function` now counts first lookups only, not one per
+  task of every launch.
+
+- Ordinary kernel calls and `ti.sync()` run the checks of newly declared fields
+  only on the first call after `ti.init()` and when a field, an SNode under
+  `ti.root` or an unfinalized `ti.FieldsBuilder` is pending. Before, each of
+  them ran the checks. The errors are the same, and a check that failed is
+  still reported by each later call until its cause is removed. The time was
+  not measured.
+
+- CPU and CUDA: launching a kernel no longer copies the launcher's record of it
+  (parameter list and task list). Only the CPU and CUDA launchers changed; the
+  AMDGPU launcher still makes the copy.
+
+- LLVM kernels can reuse ndarray data and gradient pointers and shape
+  dimensions across element stores within a launch.
+
+- `ti.nw.linalg` field operations (and the field drivers of the local solvers
+  and `matvec`, which use the same helpers): the layout description and the
+  field view of an operand are formed on its first use and kept on the field
+  object, instead of being rebuilt from every component's SNodes on every call.
+  Before each launch the generation of every SNode tree that holds a component
+  is still compared with the recorded one, so a field of a destroyed tree or of
+  a program ended by `ti.reset()` raises the same error as before. Results,
+  errors and signatures are unchanged. Microseconds per call including a sync,
+  fields of 1,000 elements, one A100 and one x86 CPU, medians over nine
+  operations and f32/f64 (`misc/nw_tools/field-call-cost`), before / after / a
+  plain Taichi kernel:
+
+  | Field | CUDA | CPU |
+  |---|---:|---:|
+  | scalar | 175 / 103 / 36 | 290 / 251 / 197 |
+  | 3-vector | 234 / 104 / 36 | 323 / 224 / 173 |
+  | 3x3 matrix | 379 / 105 / 36 | 408 / 219 / 168 |
+  | 9x9 matrix | 2027 / 107 / 37 | 1444 / 231 / 175 |
+
+  The Python preparation of a call takes 6 microseconds (60 to 1,240 before);
+  the rest is the kernel launch.
+
+- `ti.nw.linalg` field operations: an operand that a call does not have (mask,
+  validity flag, device coefficient, unused `ys` of `multi_dot_into`) is no
+  longer passed to the kernel as a second view of another operand, and a
+  squared norm passes its field once. `copy` launches with 2 array arguments
+  instead of 6, `fill` and `scale` with 1 instead of 6, `dot_into` with 3 and
+  `norm_into` and `max_abs_into` with 2 instead of 4, 4 and 3. Each set of
+  absent operands has its own kernel instance; a norm no longer shares the
+  instance of `dot_into`. These figures count arguments; the table above was
+  measured without this change. With it, on an A100 (1,000 elements, medians
+  over shapes and f32/f64, microseconds including a sync; first engine build /
+  with both changes / plain kernel): `copy` 304 / 80 / 26, `fill` and `scale`
+  226 / 73 / 35, `axpy` and `axpby` 307 / 82 / 37, `dot_into` 1998 / 1053 / 37,
+  `norm_into` and `norm_sq_into` 1658 / 1042 / 37, `max_abs_into` 989 / 880 /
+  35.
+
+- `ti.nw.linalg` reductions in the default `"atomic"` mode on CUDA (`dot_into`,
+  `norm_sq_into`, `norm_into`, `max_abs_into`, `check_finite_into`,
+  `multi_dot_into` and the fused operations): a field that does not fill the
+  largest grid of the device no longer launches it. Every launched thread adds
+  a partial result to the total, also without an element, so a field of 1,000
+  elements paid for several hundred thousand atomic operations. The grid now
+  follows the length of the field (see the entry on CUDA `range` loops above),
+  with one kernel instance for fields of every length. The terms added are the
+  same; the order of the additions is not fixed, as before. The updates no
+  longer pass coefficients they do not read. Measured on a GB10 (CUDA, 1,000
+  entries, microseconds per call, before / after / a plain kernel), with the
+  reductions compiled for a constant loop end of 1,024 instead of the grid
+  sized at launch: copy 152 / 30 / 13, f64 dot 407 / 36 / 19, f64 norm 407 / 33
+  / 19.
+
+- `ti.nw.linalg` field operations called again on the same fields launch the
+  kernel instance of the earlier call without repeating the operand checks and
+  the instance lookup. Each call still checks that every operand has its
+  recorded components, that their SNode trees are live and that no `ti.ad.Tape`
+  or forward-mode context records; pending fields are materialized as before.
+  Results and signatures are unchanged. Coefficients and factors given as
+  numbers are now converted before the operands are checked (also in `matvec`),
+  so a call with both a bad number and a bad operand reports the number.
+  Microseconds per call, before / after / a plain kernel: 72 to 82 / 41 to 50 /
+  26 to 38 on an A100; on a GB10, after / a plain kernel: 16 to 20 / 10 to 15.
+
+- `ti.nw.linalg` field operations called again on the same fields launch
+  through a launch context that already holds the field views and set only the
+  numbers that changed. The cost of a call grew with the number of its
+  arguments: at 1,048,576 entries on an A100 `lincomb` with three operands took
+  22 to 31 microseconds more than a plain kernel in both f32 and f64. Results
+  do not change. The new cost was not measured with the engine.
+
+- `ti.nw.solvers.lu_factor` and `lu_solve` of orders 2 to 5: the solves
+  (vector, matrix and unit-scale) on every backend, and the factorizations
+  (equilibrated and unscaled) on CUDA except order 5 in f32, run a fully
+  unrolled native body that chooses the pivot row by selects instead of
+  indexing with it, so that once inlined its operands are addressed at constant
+  indices only. The CUDA tests look for local memory in kernels holding only a
+  scaled vector solve of order 3 or 5, or, where the unrolled factor is used,
+  an equilibrated factor or the combined factor and solve of those orders (not
+  checked: matrix and unit-scale solves, larger callers, spills in the machine
+  code). Time of the unrolled over the general body on a GB10, CUDA, 1,048,576
+  points: factor of order 3 0.97 (f64) and 0.82 (f32), of order 5 1.02 (f64)
+  and 1.11 (f32); solves of orders 3 and 5 0.92 to 1.01. Order 5 in f32
+  therefore keeps the general factor (1.703 against 1.897 ns per point), and so
+  do all orders on the CPU backends, where the unrolled factor was slower (f64,
+  order 5: 12.8 against 8.4 ns per point). Orders 2 and 4 were not timed. The
+  unrolled body performs the same operations in the same order as the general
+  one: with the same arithmetic (backend, `fast_math`, no operand known at
+  compile time) factors, statuses and solutions are the same bits. `LUFactor`
+  and its fields are unchanged. Orders 1 and 6 to 9 keep their bodies.
+
+- The native bodies of `ti.nw` are in a bitcode file of their own,
+  `runtime_nw_<arch>.bc`, next to `runtime_<arch>.bc`. The engine reads it when
+  a kernel that calls a native body is compiled, so a program without one, or
+  with all such kernels in the offline cache, starts without parsing the
+  bodies. Results do not change. A missing, damaged or foreign file raises an
+  error that names it. Loading an AOT module does not need the file.
+
 - The wheels are on PyPI as `nw-engine` (`pip install nw-engine`), as well as
   on the GitHub release of their tag.
+
 - The wheel metadata requires Python 3.12 or newer and lists CPython 3.12 as
   its only Python classifier. The metadata of 0.1.0 said Python 3.9 or newer,
   although only CPython 3.12 wheels exist.
-- Release 0.1.0 is archived on Zenodo: version DOI 10.5281/zenodo.25100481,
-  DOI for all versions 10.5281/zenodo.25100480.
+
+- macOS performance: performance work currently targets Linux (x86-64, ARM64
+  and NVIDIA GPUs). The macOS ARM64 wheel is supported for correctness, but it
+  is not tuned, and some operations may run slower than in earlier releases.
+  Please report wrong results on macOS as bugs. Once the Linux wheels have
+  measured per-device defaults, macOS will get the same performance work.
+
+- `misc/check_env.py` reads CUDA library names and their search order from the
+  engine environment definition.
+
+### Added
+
+Unless stated otherwise the new `ti.nw` operations are provisional: their names
+and arguments may still change. `ti.nw.CAPABILITIES_VERSION` is 86 (20 in
+0.1.0); the number in brackets is the version that added an entry.
+
+#### General
+
+- Every operation of `ti.nw.capabilities()` has a `tier`, `"stable"` or
+  `"provisional"` (no stability promise); all earlier operations are
+  `"stable"`. `supports()` is unchanged (`ti.nw.CAPABILITIES_VERSION` 21).
+
+- Capability entries (kind `"local"`, f32 and f64, every backend,
+  `derivative: False`, tier `"stable"`) for the `ti.nw.tensors` functions of
+  0.1.0 `identity_t4`, `sym_projector_t4`, `t4_minor_projection_to_mandel`,
+  `mandel_to_t4`, `sym_part_to_mandel`, `mandel_to_matrix` and
+  `matrix_to_mandel`, so `ti.nw.supports("tensors.<name>")` is True for them;
+  the functions are unchanged (`ti.nw.CAPABILITIES_VERSION` 22).
+
+- One list of status codes for every `ti.nw` module. -1
+  (`STATUS_UNINITIALIZED`), 0 (`STATUS_OK`) and 2 (`STATUS_NONFINITE`) mean the
+  same in every module. Every new code is unique across modules, from 16 on:
+  `ti.nw.solvers.STATUS_ITERATION_LIMIT` (16), `STATUS_LINE_SEARCH_FAILED` (17)
+  and `STATUS_OUTSIDE_BOUNDS` (18); `ti.nw.elements.STATUS_SINGULAR` (19) and
+  `STATUS_INVERTED` (20); `ti.nw.grid.STATUS_BAD_SPACING` (21). Later ones are
+  `STATUS_INVALID_SPARSE_PLAN` (22) and `STATUS_INACCURATE` (23) of
+  `ti.nw.sparse`. The 0.1.0 codes are unchanged: 1 and 3 keep their
+  module-local meanings (`solvers`: `STATUS_ZERO_PIVOT`, `STATUS_NOT_SPD`;
+  `spectral`: `STATUS_NOT_CONVERGED`, `STATUS_OUTSIDE_DOMAIN`), so a caller
+  that combines statuses from several operations keeps a 1 or 3 with the module
+  that returned it.
+
+- The keyword `native` of the `ti.nw` operations written in Taichi (versions 63
+  to 85): `False` (the default) is the inline form; `native=True` inserts a
+  generated native body with the same arithmetic in the same order on x64,
+  arm64 and CUDA, in f32 and f64; `native="auto"` takes the form named by the
+  route table of the backend, which is the inline form for every operation in
+  this release. On other backends and in kernels compiled for differentiation
+  `native=True` raises an error at compile time.
+  - Operations: in `ti.nw.tensors` `inverse3_det`, `tensor4_apply`,
+    `tensor4_apply_left`, `tensor4_compose`, `tensor4_mode`, `acoustic`,
+    `voigt_to_mandel`, `mandel_to_voigt`, `congruence`, `cofactor`,
+    `sym_outer`, the two `two_point_tangent_apply` forms and
+    `low_rank_update_apply` (1 to 6 columns); in `ti.nw.spectral` the
+    eigen-solvers, `principal_values`, `sym_expm`, `polar3` and `svd3` (not
+    with `method="qdwh"`), and the matrix functions and derivatives whose
+    capability entries list it; the operations of `ti.nw.kinematics`; the
+    point, face and stiffness operations of `ti.nw.elements`; and in
+    `ti.nw.grid` `diffusion_row` and the Fourier-bin operations except
+    `derivative_symbol`. The capability entries give the values (`"native"`),
+    the backends (`"native_archs"`) and, where they are limited, the node
+    counts (`"native_nodes"`: 4, 8, 10 or 20; faces TRI3, TRI6, QUAD4 and
+    QUAD8). For another size `native=True` raises and `"auto"` is the inline
+    form.
+  - `ti.nw.kinematics.pk1_to_pk2_pullback` treats `native=True` as a request:
+    where no native body can be used it takes the inline form without an error.
+  - Without `fast_math` the two forms return the same bits on the CPU backends
+    and in f64 on CUDA. In f32 on CUDA devices from sm_100 on (a GB10) they
+    agree to rounding, because the compiler joins pairs of f32 operations into
+    packed instructions differently in the two forms; `TI_NW_CUDA_SLP=0` turns
+    that off. Statuses and failure fills are the same; a determinant with
+    `STATUS_NONFINITE` may be NaN in one form and infinite in the other. With
+    `fast_math` the forms agree to rounding; eigenvectors may be another basis
+    where roots are close, and on CUDA in f32 the inline `skew_exp` calls the
+    fast sine of the device and the native body the accurate one.
+  - The bodies are written by `misc/nw_tools/native-gen/nwgen.py` from the
+    Python formula of each operation.
+
+- `ti.nw.device_buffer(x)` gives the address and byte strides of a primitive
+  ndarray or a contiguous dense field on CPU and CUDA, as a writable borrowed
+  array interface. `ti.nw.cuda_device()` gives the identity of the first
+  visible GPU and the CUDA driver version. `require_default_cuda_stream` checks
+  that kernels launch on the default stream (38, 39, 41).
+
+- `taichi/nw/env_definition.json` in the wheel states the build identity,
+  Python dependencies, CUDA library requirements and the optional cuDSS and
+  multi-GPU (NCCL) groups. `taichi/nw/env_check.sh` verifies an installed
+  environment against it and records its build identity as JSON.
+
+- `misc/nw_tools/` holds the benchmarks and test helpers used for the fork,
+  each with a README. They are part of the source, not of the wheel.
+
+#### `ti.nw.tensors`
+
+- `inverse3_det(A, *, require_positive=False, on_failure="zero")`: inverse,
+  determinant and status of a 3x3 matrix together. `require_positive=True`
+  rejects negative determinants as well as zero. A nonfinite reciprocal of an
+  accepted determinant gives `STATUS_NONFINITE`. With `on_failure="nan"` every
+  entry of a failed inverse is the canonical quiet NaN, also under fast math
+  (43, 45).
+
+- `sym_outer`, `jump_basis`, `axial`, `hat`, `cofactor`, `congruence`,
+  `voigt_average_bulk_modulus` and `low_rank_update_apply` (33).
+
+- `ti.nw.tensors.two_point_tangent_apply(F, S, C, grad_v)`: `(dP, status)` with
+  `dP = grad_v S + F (C : sym(F^T grad_v))` for a 6x6 Mandel or 9x9 `C`,
+  without forming the 9x9 two-point tangent; with it `ti.nw.tensors.STATUS_OK`
+  and `STATUS_NONFINITE` (the shared codes 0 and 2) (23).
+
+- `ti.nw.tensors.two_point_tangent_apply_isotropic(F, S, lam, mu, grad_v)`: the
+  same for the isotropic tangent given by its Lame constants (23).
+
+#### `ti.nw.kinematics`
+
+- `green_strain`, the Hughes-Winget increments `hw_increment` and
+  `hw_increment_velocity`, `hw_pk1_jvp` (the PK1 stress and its variation
+  together as `(P, dP)`), the pull-backs `spatial_to_pk2`,
+  `spatial_pullback_jvp` and `pk1_to_pk2_pullback`, and `admissible_rank1_jump`
+  (37). In f32 `spatial_pullback_jvp` multiplies the tangent by `det F` first:
+  a product `det(F) C` above 3.4e38 gives a tangent that is not finite, with
+  `STATUS_OK`.
+
+- `ti.nw.kinematics.hw_pk1_tangent` (78): the whole derivative of the end PK1
+  stress of a Hughes-Winget step with respect to `F`, with the stress, from the
+  operands of `hw_pk1_jvp` without a direction. It returns what nine calls of
+  `hw_pk1_jvp` with the unit directions return, to rounding, with 2,685
+  arithmetic operations instead of about 11,000. An operand that is not finite
+  need not make every entry NaN, as it does there. The result is a flat81
+  vector (the default) or a t4 matrix, as the PK1 stiffness forms of
+  `ti.nw.elements` take it. The stresses need not be symmetric. Both Jacobians
+  are Mandel matrices; convert tensorial Voigt ones.
+
+- `ti.nw.kinematics.pk2_to_pk1_tangent` (80): the whole derivative dP/dF of
+  `P = F S(E)` from `F`, the second Piola-Kirchhoff stress and the material
+  tangent `dS/dE`. The tangent is a 6x6 Mandel matrix, a 9x9 t4 matrix or an
+  81-vector, and needs no major symmetry; in its last two indices only the
+  symmetric part enters, because the strain is symmetric. The result is a
+  flat81 vector (the default) or a t4 matrix, as the PK1 stiffness forms of
+  `ti.nw.elements` take it. It takes 729 arithmetic operations for a 6x6
+  tangent and 756 for a full one.
+
+#### `ti.nw.elements`
+
+- `isoparametric_map`: `detJ` and `dN/dX` of a 3-D element at one point from
+  one cofactor pass, with a scale-free singular test (`STATUS_SINGULAR`, 19)
+  and an inverted status (`STATUS_INVERTED`, 20). `element_gather`,
+  `element_gather_grad`, `element_force_accumulate` and
+  `element_force_scatter`: nodal values read once through the connectivity,
+  their gradient at a point, and nodal forces summed over the points of an
+  element before one atomic add per node and component (24).
+
+- `element_pullback_map`, `element_pullback_grad` and `element_pullback_force`:
+  the same pass on coordinates relative to the element, which is more accurate
+  far from the origin (31). On a GB10 with CUDA it ran from 13 % slower (HEX20
+  f32) to 13 % faster (HEX20 f64) than the pass above.
+
+- Stiffness contributions of a node pair, one 3x3 block at a time:
+  `stiffness_block`, `stiffness_block_accumulate` and
+  `geometric_stiffness_block` for a symmetric-strain tangent in Mandel,
+  tensorial Voigt or engineering Voigt storage (44); `pk1_stiffness_block` and
+  `pk1_stiffness_block_accumulate` for a full dP/dF tangent without assumed
+  symmetry, stored as `"flat81"` (default) or `"t4"` (46). `stiffness_column`
+  and `pk1_stiffness_column` compute the part shared by all row nodes once, for
+  the `*_from_column` forms (46, 47). Pass `F` to both stages for the total
+  Lagrangian material tangent.
+
+- `fbar_dilatation`, `surface_frame`, `face_local_jump`, `face_tangent_action`,
+  the face mass products and `corner_dilatational_length` (35).
+  `fbar_dilatation` reports the status of the failing point with the lowest
+  index and takes at most 33,554,431 points. `corner_dilatational_length` uses
+  the corner positions and a static `quadratic` flag; a volume that overflows
+  gives length 0 and `STATUS_SINGULAR`.
+
+- `element_cfl_length`: a bound of the explicit time step from the mapped
+  geometry (48). Supply the stiffness quadrature and positive lumped mass
+  fractions; curved elements are covered. Default equal fractions are heuristic
+  for quadratic elements. Use the current c_d. The bound excludes
+  hourglass-control stiffness, contact, penalty terms and nonlinear tangent
+  effects beyond that speed. Map validity is checked only at quadrature points.
+
+- `scalar_mass_block` and `scalar_diffusion_block` return the symmetric element
+  blocks `w N N^T` and `w G G^T` of a scalar unknown at one point (51);
+  `scalar_mass_row` and `scalar_diffusion_row` one row of them, for loops with
+  one thread per element row (77). The weight of the diffusion row can also be
+  a matrix. For the 20-node element, mass plus diffusion of 262,144 points,
+  with one gradient table shared by all elements, took 0.29 ms in f32 and 5.3
+  ms in f64 on a GB10, against 2.9 and 11.8 ms with the blocks. With 8 and 10
+  nodes the rows were about three times faster in f32 and up to 1.4 times
+  slower in f64.
+
+- `element_matrix_apply` multiplies the gathered nodal values of one element by
+  its stored dense matrix, so a matrix-vector product reads each node once per
+  element (52).
+
+#### `ti.nw.solvers`
+
+- `local_newton`: damped Newton iteration for a local system of 1 to 9
+  unknowns, the law passed as `ti.func` callables, with backtracking, optional
+  bounds, one full Newton update after convergence (`polish=True`) and, with
+  `return_factor=True`, the LU factor of the Jacobian at the converged iterate.
+  It returns `STATUS_ITERATION_LIMIT` (16), `STATUS_LINE_SEARCH_FAILED` (17),
+  `STATUS_OUTSIDE_BOUNDS` (18) or `STATUS_SINGULAR` (19) (25). The keyword
+  `linear_solve` selects the solve of the step (27, 79):
+  - `"pivoted"` (default): scaled partial pivoting as in `lu_factor`;
+  - `"direct"`: the adjugate, for 1 to 3 unknowns and well-scaled,
+    well-conditioned Jacobians. A Jacobian outside the documented range is
+    refused with `STATUS_SINGULAR` even if it is regular (in f32, `2^50 I`). A
+    passed singular test does not imply an accurate step: near the threshold an
+    f32 step of 2 unknowns can be 14 percent off with `STATUS_OK`. The
+    documentation of the function gives the ranges and the error bound;
+  - `"row_scaled"`: the pivots and the singular test of the default in exact
+    arithmetic with fewer divisions (14 against 175 for seven unknowns). A row
+    whose largest entry is outside [2^-126, 2^126] in f32 or [2^-1022, 2^1022]
+    in f64 gives `STATUS_SINGULAR`.
+
+- `condense_tangent` and `condense_tangent_apply`: the tangent `A - B J^{-1} D`
+  of an implicitly defined local state, and its product with a vector, from the
+  LU factor of `J` (25). `local_newton_tangent` returns the tangent with the
+  solution, from one elimination after the iteration, for up to 9 unknowns and
+  9 inputs (79). For a J2 law with seven unknowns (f64, 100,000 points) it
+  takes 2.6 ms on a GB10 with CUDA against 8.4 ms for `return_factor=True` with
+  `condense_tangent`, and 12.2 against 19.0 ms on its ARM64 CPU.
+
+- `local_trust_minimize` for 1 to 9 unknowns (53). It minimizes a local energy
+  given as two `ti.func` callables, one returning gradient, Hessian and a
+  further stopping measure and one returning the energy change of a trial step.
+  With no active unknown it returns the seed with status 0. A non-finite energy
+  change or tolerance gives status 2 and the last accepted iterate.
+
+- `weighted_simplex_project`, the weighted projection of a small vector on the
+  simplex, solved directly for three phases or fewer (34).
+
+- `min_curvature_dir`, the direction of the smallest eigenvalue of a small
+  symmetric matrix, from its tridiagonal form (34, 81). `tol` sets the width of
+  the eigenvalue interval relative to the largest absolute active entry, with a
+  floor of four machine epsilons; `max_iter` limits the Laguerre steps: pass
+  64. For 262,144 matrices of order 6 on a GB10 it takes 1.82 ms on CUDA and
+  13.2 ms on the ARM64 CPU in f64, 0.30 and 10.6 ms in f32.
+
+#### `ti.nw.grid`
+
+- `diffusion_row`: conservative variable-coefficient diffusion row
+  `div(D grad u)` at one cell of a 1-D, 2-D or 3-D grid from its 3^d patch,
+  compact or isotropic (2-D nine-point, 3-D nineteen-point) scheme, returning
+  the value and a status (26). A Python spacing that is infinite, zero or below
+  the smallest normal number in the dtype of the patches raises
+  `TaichiTypeError` when the kernel is compiled.
+
+- Operations at one bin of a 2-D or 3-D Fourier grid: `derivative_symbol`, the
+  symbol of a gradient for the exact derivative and the central, forward and
+  rotated differences, with three conventions for the Nyquist bin (55);
+  `gradient_mode` (56) and its adjoint `gradient_adjoint_mode` (57);
+  `project_gradient_mode` and `project_sym_gradient_mode`, the orthogonal
+  projectors on gradients and symmetric gradients (58, 59); and
+  `isotropic_green_mode`, the Green operator of an isotropic elastic medium in
+  closed form, so no inverse is stored per bin (60). No mode is dropped by
+  `derivative_symbol`: apply a floor on |d|^2 yourself.
+
+- `compact_diffusion_into`, called from Python: a mass term plus a
+  variable-coefficient diffusion operator on the active cells of a 2-D or 3-D
+  grid, whose unknowns are numbered compactly, in one kernel launch. Faces to
+  inactive cells carry no flux (61).
+
+#### `ti.nw.linalg`
+
+- The updates `elementwise_max`, `clamp_upper`, `add_abs` and `lincomb` for
+  dense fields and Taichi ndarrays (36).
+
+- `reduce_lanes_into`, reductions of many packed lanes in one call, with
+  `lane_identity`, the start values (40). Minima and maxima report unmasked
+  NaNs and keep infinities; an empty or fully masked lane gives +inf for a
+  floating minimum, -inf for a floating maximum and INT_MIN for an integer
+  maximum. f64 sums on a GB10 with CUDA, microseconds per call, against the
+  same number of separate `dot_into` calls:
+
+  | Entries | Lanes | reduce_lanes_into | Separate dot_into calls |
+  | ---: | ---: | ---: | ---: |
+  | 100,000 | 101 | 371 | 2,307 |
+  | 1,000,000 | 8 | 338 | 332 |
+  | 1,000,000 | 32 | 1,230 | 1,362 |
+  | 1,000,000 | 101 | 3,913 | 4,975 |
+
+- `fold_ranks_into` folds gathered lanes in rank order on CPU and CUDA (42).
+  Sums match the host rank fold bit for bit except for subnormal flushing. CUDA
+  flushes f32 subnormal inputs and results to zero. For f32 and f64, arm64 CPUs
+  on Linux flush subnormal inputs, partial sums and results to zero, x64 CPUs
+  flush subnormal results, and macOS keeps them. A flushed input keeps its sign; a flushed sum has the sign
+  of the sum of the flushed terms, which can differ from the sign of the
+  unflushed result.
+
+- `status_stats_into` (54). One kernel call with one loop over the field counts
+  the entries of an i32 status field that satisfy up to four caller-given
+  comparisons and takes the largest magnitude of up to four f32 or f64 residual
+  fields. A NaN is reported. An optional mask selects entries and is how an
+  unused tail of the storage is left out.
+
+- `box_natural_map_into` (62): the maximum and the sum of squares of the
+  natural map `x - clip(x - scale r, lo, hi)`, with the number of entries that
+  read or give an infinite or NaN value, optionally also without a proximal
+  term in the same pass. If an entry is invalid, the maximum and the sum are
+  NaN; clipping alone would hide a NaN residual.
+
+#### `ti.nw.sparse`
+
+- `DirectSolver` solves fixed-pattern f64 CSR systems, general or fully stored
+  symmetric indefinite (32): on x64 and arm64 with Eigen SparseLU, on CUDA with
+  NVIDIA cuDSS 1.0.x, which the user installs together with cuBLAS 13 and NVRTC
+  13. A checked solve reports `STATUS_INACCURATE` (23) when the backward error
+  exceeds the tolerance; a row of explicit zeros gives `STATUS_SINGULAR` (19)
+  in the analysis and the factorisation. Values, right-hand sides and solutions
+  can be scalar ndarrays or contiguous dense scalar or AoS vector and matrix
+  fields; CUDA uses their storage directly (49).
+
+- `DirectSolver(..., host_threads=k)` requests `k` host threads for the host
+  part of the cuDSS analysis on CUDA, through NVIDIA's threading layer
+  `libcudss_mtlayer_gomp.so.1` (capability 86). In one measurement on a GB10,
+  8 threads took the analysis of 331,776 unknowns from 4.0 to 1.7 s;
+  factorisation and solve did not change measurably. The default sets no
+  threading layer. The layer is found beside `libcudss.so.1` or through
+  `TI_CUDSS_THREADING_LIBRARY`; a missing layer raises. The CPU backend and
+  solves on several processes reject the keyword.
+
+- `DirectSolver` on several MPI processes with one CUDA GPU each, through the
+  distributed mode of cuDSS, with a global backward-error check (50).
+
+- Fills of a fixed sparse pattern on CPU and CUDA: `spgemm_values_into` (28),
+  `csr_to_bsr_values_into` and `assemble_csr_values_into` (29), and
+  `symmetric_average_into`, which averages transpose pairs (30). Operands are
+  ndarrays or contiguous dense scalar and AoS fields, without copying; keep the
+  owning SNode trees alive until the device finishes. An invalid sparse plan
+  detected on the device sets `STATUS_INVALID_SPARSE_PLAN` (22); `chain=True`
+  skips a fill after such an error. Oversized descriptors raise `OverflowError`
+  before the launch and leave the outputs untouched.
+
+- The f64 and f32 `EigenSparseMatrix` bindings have `set_value_map(offsets)`,
+  which stores a checked copy of each source element's position in a compressed
+  matrix's value array, and `scatter_values(prog, values)`, which writes a live
+  CPU ndarray of `prog` through that map in one call without changing the
+  pattern. `DirectSolver` binds the map at its first refresh and uses
+  `scatter_values` for later ones. It falls back to per-entry writes on a
+  binary without these bindings.
+
+#### Meshes (`ti.Mesh`)
+
+- Experimental: a mesh-for accepts meshes whose cells are not tetrahedra, such
+  as hexahedra with eight vertices. The number of entries of a relation from a
+  higher to a lower order is taken from the length of its table in the mesh
+  metadata, and must be the same for every element. Meshes of triangles and
+  tetrahedra are meant to keep their generated code and offline cache keys. The
+  package has no loader for such meshes.
+
+- `ti.mesh_local` on CUDA reports an error that names the attribute when a
+  vector or matrix attribute would be cached (before: a failed assertion in a
+  later pass). The experimental automatic cache no longer selects vector
+  attributes.
+
+- On CUDA, a mesh-for whose patch-local cache exceeds 48 KB of shared memory
+  for the largest patch is an error that gives the sizes. The cache holds the
+  attributes named in `ti.mesh_local` and, also without that hint, the index
+  maps of the elements reached through relations.
+
+- Mesh metadata whose high-to-low relation table does not hold the same number
+  of entries for every element is rejected with a ValueError.
 
 ## 0.1.0 (2026-12-09)
 

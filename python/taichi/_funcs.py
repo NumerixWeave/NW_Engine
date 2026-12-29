@@ -1,8 +1,11 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import math
+import re
+import warnings
 
 from taichi.lang import impl, ops
 from taichi.lang.impl import get_runtime, grouped, static
-from taichi.lang.kernel_impl import func
+from taichi.lang.kernel_impl import _decomposition_sites, func
 from taichi.lang.matrix import Matrix, Vector
 from taichi.types import f32, f64
 from taichi.types.annotations import template
@@ -524,8 +527,30 @@ def _sym_eig3x3(A, dt):
     return eigenvalues, Q
 
 
+def _warn_decomposition(message):
+    runtime = get_runtime()
+    info = runtime.get_current_src_info() if runtime.src_info_stack else ""
+    sites = _decomposition_sites.get()
+    if sites is not None:
+        key = (info, message)
+        if key in sites:
+            return
+        sites.add(key)
+    match = re.match(r'File "(.*)", line ([0-9]+),', info)
+    if match:
+        # Python hides a DeprecationWarning of a module other than __main__; the filter that
+        # Taichi installs shows those of its own modules.
+        warnings.warn_explicit(message, DeprecationWarning, match[1], int(match[2]), module=__name__)
+    else:
+        warnings.warn(message, DeprecationWarning, stacklevel=3)
+
+
 def polar_decompose(A, dt=None):
-    """Perform polar decomposition (A=UP) for arbitrary size matrix.
+    """Perform polar decomposition (A=UP) for a 2x2 or 3x3 matrix.
+
+    ti.polar_decompose is deprecated for 3x3 matrices because in f64 it is accurate to
+    about 1e-9 only. Use ti.nw.spectral.polar3, which also returns a status and requires det(F) > 0
+    with the default method.
 
     Mathematical concept refers to https://en.wikipedia.org/wiki/Polar_decomposition.
 
@@ -541,12 +566,21 @@ def polar_decompose(A, dt=None):
     if A.n == 2:
         return _polar_decompose2d(A, dt)
     if A.n == 3:
+        _warn_decomposition(
+            "ti.polar_decompose is deprecated for 3x3 matrices because in f64 it is accurate to about "
+            "1e-9 only. Use ti.nw.spectral.polar3, which also returns a status and requires det(F) > 0 "
+            "with the default method."
+        )
         return _polar_decompose3d(A, dt)
     raise Exception("Polar decomposition only supports 2D and 3D matrices.")
 
 
 def svd(A, dt=None):
-    """Perform singular value decomposition (A=USV^T) for arbitrary size matrix.
+    """Perform singular value decomposition (A=USV^T) for a 2x2 or 3x3 matrix.
+
+    ti.svd is deprecated for 3x3 matrices because in f64 it is accurate to about 1e-9 only and
+    it returns a negative singular value when det(A) < 0. Use ti.nw.spectral.svd3, which also returns a status and gives s as a
+    descending vector of non-negative singular values.
 
     Mathematical concept refers to https://en.wikipedia.org/wiki/Singular_value_decomposition.
 
@@ -562,6 +596,11 @@ def svd(A, dt=None):
     if A.n == 2:
         return _svd2d(A, dt)
     if A.n == 3:
+        _warn_decomposition(
+            "ti.svd is deprecated for 3x3 matrices because in f64 it is accurate to about 1e-9 only and it "
+            "returns a negative singular value when det(A) < 0. Use ti.nw.spectral.svd3, which also returns a status and gives s as a "
+            "descending vector of non-negative singular values."
+        )
         return _svd3d(A, dt)
     raise Exception("SVD only supports 2D and 3D matrices.")
 
@@ -589,6 +628,10 @@ def eig(A, dt=None):
 def sym_eig(A, dt=None):
     """Compute the eigenvalues and right eigenvectors of a real symmetric matrix.
 
+    ti.sym_eig is deprecated for 3x3 matrices because it can return wrong eigenvectors, in f64
+    too, for example for a sheared matrix or close eigenvalues. Use ti.nw.spectral.sym_eig3,
+    which returns a struct with ascending evals, evecs and a status.
+
     Mathematical concept refers to https://en.wikipedia.org/wiki/Eigendecomposition_of_a_matrix.
 
     Args:
@@ -604,6 +647,11 @@ def sym_eig(A, dt=None):
     if A.n == 2:
         return _sym_eig2x2(A, dt)
     if A.n == 3:
+        _warn_decomposition(
+            "ti.sym_eig is deprecated for 3x3 matrices because it can return wrong eigenvectors, in f64 too, "
+            "for example for a sheared matrix or close eigenvalues. Use ti.nw.spectral.sym_eig3, which "
+            "returns a struct with ascending evals, evecs and a status."
+        )
         return _sym_eig3x3(A, dt)
     raise Exception("Symmetric eigen solver only supports 2D and 3D matrices.")
 

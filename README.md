@@ -10,15 +10,21 @@ and generate native `sm_121` code. Existing Python code still uses
 | If you need… | Start here |
 | --- | --- |
 | A standard Taichi installation on a platform already supported upstream | Use [upstream Taichi](https://github.com/taichi-dev/taichi). |
-| Native `sm_121` on Linux ARM64 and GB10 (for example, DGX Spark) | Install `nw-engine` from PyPI or a wheel from the [0.1.0 release](https://github.com/NumerixWeave/NW_Engine/releases/tag/v0.1.0), or build this fork from source using [BUILD.md](BUILD.md). |
+| Native `sm_121` on Linux ARM64 and GB10 (for example, DGX Spark) | Install `nw-engine` from PyPI or a wheel from the [releases](https://github.com/NumerixWeave/NW_Engine/releases), or build this fork from source using [BUILD.md](BUILD.md). |
 | Direct field cuFFT or native NCCL halo exchange | Those are NumerixWeave features. They are implemented in NumerixWeave, not in this runtime. |
 
 The initial build target is Linux ARM64, CPython 3.12 and LLVM 22. An
 earlier GB10 build exercised CPU and CUDA; that does not qualify every
-revision of this fork. Release 0.1.0 also has wheels for Linux x86-64 and
-macOS ARM64; its release notes state what was tested on each platform. No
-claim is made for Windows. CPU, CUDA and the C API are enabled in
+revision of this fork. The releases also have wheels for Linux x86-64 and
+macOS ARM64; the notes of each release state what was tested on each
+platform. No claim is made for Windows. CPU, CUDA and the C API are enabled in
 the documented build; OpenGL and Vulkan are off.
+
+**macOS performance.** Performance work currently targets Linux (x86-64, ARM64
+and NVIDIA GPUs). The macOS ARM64 wheel is supported for correctness, but it is
+not tuned, and some operations may run slower than in earlier releases. Please
+report wrong results on macOS as bugs. Once the Linux wheels have measured
+per-device defaults, macOS will get the same performance work.
 
 ## Get the source
 
@@ -36,7 +42,7 @@ python -m pip install nw-engine
 
 The same wheels are attached to the GitHub release of their tag, with a
 `SHA256SUMS` file. The wheel's distribution is `nw-engine` (version
-`0.1.0`), while the package is still imported as `taichi` and
+`0.2.0`), while the package is still imported as `taichi` and
 `taichi.__version__` reports the upstream version `1.7.4`. Check the fork's
 version with `importlib.metadata.version("nw-engine")`. Stock `taichi` and
 `nw-engine` provide the same Python import, so never install both in one

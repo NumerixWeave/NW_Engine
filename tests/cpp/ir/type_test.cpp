@@ -1,3 +1,8 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
+#include <cstring>
+#include <new>
+
 #include "gtest/gtest.h"
 
 #include "taichi/ir/type_factory.h"
@@ -42,6 +47,41 @@ TEST(Type, TypeToString) {
   auto qi1 = TypeFactory::get_instance().get_quant_int_type(1, true, i32);
   auto qa = TypeFactory::get_instance().get_quant_array_type(i32, qi1, 32);
   EXPECT_EQ(qa->to_string(), "qa(qi1x32)");
+}
+
+// value_bits of a constant constructed in memory whose bytes are all 0xFF.
+template <typename... Args>
+uint64 bits_over_ones(const Args &...args) {
+  alignas(TypedConstant) unsigned char memory[sizeof(TypedConstant)];
+  std::memset(memory, 0xFF, sizeof(memory));
+  return (new (memory) TypedConstant(args...))->value_bits;
+}
+
+TEST(TypedConstant, ConstructorsDefineAllBytes) {
+  EXPECT_EQ(bits_over_ones(), 0u);
+  EXPECT_EQ(bits_over_ones(PrimitiveType::f32), 0u);
+
+  EXPECT_EQ(bits_over_ones(float32(1)), 0x3F800000u);
+  EXPECT_EQ(bits_over_ones(float64(1)), 0x3FF0000000000000u);
+  EXPECT_EQ(bits_over_ones(int8(-1)), 0xFFu);
+  EXPECT_EQ(bits_over_ones(int16(-1)), 0xFFFFu);
+  EXPECT_EQ(bits_over_ones(int32(-1)), 0xFFFFFFFFu);
+  EXPECT_EQ(bits_over_ones(int64(1)), 1u);
+  EXPECT_EQ(bits_over_ones(uint1(true)), 1u);
+  EXPECT_EQ(bits_over_ones(uint8(1)), 1u);
+  EXPECT_EQ(bits_over_ones(uint16(1)), 1u);
+  EXPECT_EQ(bits_over_ones(uint32(1)), 1u);
+  EXPECT_EQ(bits_over_ones(uint64(1)), 1u);
+
+  for (auto dt : {PrimitiveType::i8, PrimitiveType::i16, PrimitiveType::i32,
+                  PrimitiveType::i64, PrimitiveType::u1, PrimitiveType::u8,
+                  PrimitiveType::u16, PrimitiveType::u32, PrimitiveType::u64}) {
+    EXPECT_EQ(bits_over_ones(dt, 1), 1u) << dt->to_string();
+  }
+  // An f16 constant holds an f32 value.
+  EXPECT_EQ(bits_over_ones(PrimitiveType::f16, 1), 0x3F800000u);
+  EXPECT_EQ(bits_over_ones(PrimitiveType::f32, 1), 0x3F800000u);
+  EXPECT_EQ(bits_over_ones(PrimitiveType::f64, 1), 0x3FF0000000000000u);
 }
 
 }  // namespace taichi::lang

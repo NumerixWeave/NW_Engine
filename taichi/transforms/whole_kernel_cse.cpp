@@ -4,6 +4,7 @@
 
 #include "taichi/ir/ir.h"
 #include "taichi/ir/analysis.h"
+#include "taichi/ir/snode.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/visitors.h"
@@ -71,12 +72,56 @@ class WholeKernelCSE : public BasicStmtVisitor {
   // when a large block loses many statements.
   std::vector<Stmt *> eliminated_;
 
+  // The SNodes that the kernel deactivates, itself or in the real functions
+  // it calls. A deactivated cell of a pointer SNode can be given back to its
+  // allocator, so an address looked up before the deactivation is stale
+  // after it. Lookups in these SNodes are not merged.
+  std::unordered_set<SNode *> deactivated_;
+
+  // The pointer, hash and dynamic SNodes that the kernel activates, itself or
+  // in the real functions it calls. A lookup that does not activate gives the
+  // ambient element for an inactive cell, and another address once the cell
+  // is activated, so such lookups in these SNodes are not merged. Activating
+  // lookups give the cell itself and are merged unless the SNode is also
+  // deactivated.
+  std::unordered_set<SNode *> activated_;
+
  public:
   using BasicStmtVisitor::visit;
 
   explicit WholeKernelCSE(IRNode *root) : root_(root) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
+    deactivated_ = irpass::analysis::gather_deactivations_with_calls(root);
+    activated_ = irpass::analysis::gather_activations(root);
+  }
+
+  // Whether the address that |stmt| computes is also right at a later
+  // statement with the same operands. lower_access looks up the cell of an
+  // element of a matrix field where its MatrixPtrStmt stands, and the cells
+  // of other accesses where the access stands, so the rules for lookups
+  // apply to those MatrixPtrStmts as well. The activate flag of a
+  // GlobalPtrStmt is true until flag_access sets it, so it does not tell
+  // here whether the lookup will activate: an element of a matrix field below
+  // a SNode that the kernel activates or deactivates is not merged at all.
+  // Its lookups are merged after lower_access, by the rule for
+  // SNodeLookupStmts, where the flag is right.
+  bool address_stays_valid(Stmt *stmt) const {
+    if (auto *lookup = stmt->cast<SNodeLookupStmt>()) {
+      return deactivated_.count(lookup->snode) == 0 &&
+             (lookup->activate || activated_.count(lookup->snode) == 0);
+    }
+    if (auto *element = stmt->cast<MatrixPtrStmt>()) {
+      if (auto *ptr = element->origin->cast<GlobalPtrStmt>()) {
+        for (SNode *snode = ptr->snode; snode != nullptr;
+             snode = snode->parent) {
+          if (deactivated_.count(snode) > 0 || activated_.count(snode) > 0) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
   }
 
   bool is_done(Stmt *stmt) {
@@ -206,6 +251,8 @@ class WholeKernelCSE : public BasicStmtVisitor {
 
   void visit(Stmt *stmt) override {
     if (!stmt->common_statement_eliminable())
+      return;
+    if (!address_stays_valid(stmt))
       return;
     // container_statement does not need to be CSE-ed
     if (stmt->is_container_statement())

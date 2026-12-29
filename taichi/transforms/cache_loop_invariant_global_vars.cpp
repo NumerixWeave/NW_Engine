@@ -1,5 +1,12 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/transforms/loop_invariant_detector.h"
 #include "taichi/ir/analysis.h"
+#include "taichi/ir/type_utils.h"
+
+#include <algorithm>
+#include <map>
+#include <optional>
 
 namespace taichi::lang {
 
@@ -29,6 +36,13 @@ class CacheLoopInvariantGlobalVars : public LoopInvariantDetector {
   std::unordered_set<Stmt *> dynamic_indexed_ptrs_;
 
   OffloadedStmt *current_offloaded;
+
+  // The global pointers accessed in a loop body, nested blocks included. The
+  // value tells whether one of the accesses writes.
+  std::unordered_map<Block *, std::unordered_map<Stmt *, bool>> loop_accesses_;
+  // The deactivations in a loop body, nested blocks included.
+  std::unordered_map<Block *, std::vector<Stmt *>> loop_deactivations_;
+  std::map<std::pair<Stmt *, Block *>, bool> has_overlapping_access_;
 
   explicit CacheLoopInvariantGlobalVars(const CompileConfig &config)
       : LoopInvariantDetector(config) {
@@ -199,9 +213,102 @@ class CacheLoopInvariantGlobalVars : public LoopInvariantDetector {
     return alloca_stmt;
   }
 
+  const std::unordered_map<Stmt *, bool> &accesses_in(Block *loop) {
+    auto [it, inserted] = loop_accesses_.try_emplace(loop);
+    if (inserted) {
+      auto &accesses = it->second;
+      irpass::analysis::gather_statements(loop, [&](Stmt *stmt) {
+        if (auto *load = stmt->cast<GlobalLoadStmt>()) {
+          accesses[load->src] |= false;
+        } else if (auto *store = stmt->cast<GlobalStoreStmt>()) {
+          accesses[store->dest] |= true;
+        } else if (auto *atomic = stmt->cast<AtomicOpStmt>()) {
+          accesses[atomic->dest] |= true;
+        } else if (auto *func_call = stmt->cast<FuncCallStmt>()) {
+          for (auto *dest : func_call->get_store_destination()) {
+            accesses[dest] |= true;
+          }
+          for (auto *src : func_call->get_load_pointers()) {
+            accesses[src] |= false;
+          }
+        } else if (auto *op = stmt->cast<SNodeOpStmt>();
+                   op && op->op_type == SNodeOpType::deactivate) {
+          loop_deactivations_[loop].push_back(op);
+        }
+        return false;
+      });
+    }
+    return it->second;
+  }
+
+  static bool may_overlap(Stmt *ptr1, Stmt *ptr2) {
+    auto *element1 = ptr1->cast<MatrixPtrStmt>();
+    auto *element2 = ptr2->cast<MatrixPtrStmt>();
+    if ((element1 && !element1->component_snodes.empty()) ||
+        (element2 && !element2->component_snodes.empty())) {
+      // A component with a run-time index may be any of them.
+      auto places1 = irpass::analysis::get_reached_places(ptr1);
+      auto places2 = irpass::analysis::get_reached_places(ptr2);
+      return std::find_first_of(places1.begin(), places1.end(),
+                                places2.begin(),
+                                places2.end()) != places1.end();
+    }
+    Stmt *base1 = element1 ? element1->origin : ptr1;
+    Stmt *base2 = element2 ? element2->origin : ptr2;
+    // Elements of two array arguments can be views of one buffer that start
+    // at different components.
+    const bool arrays_may_be_offset =
+        (base1->is<ExternalPtrStmt>() || base2->is<ExternalPtrStmt>()) &&
+        !irpass::analysis::same_array_argument(base1, base2);
+    if (element1 && element2 && !arrays_may_be_offset &&
+        base1->ret_type.ptr_removed()->is<TensorType>() &&
+        base1->ret_type.ptr_removed() == base2->ret_type.ptr_removed()) {
+      // Different components, both given by their index in the matrix.
+      auto diff = irpass::analysis::value_diff_ptr_index(element1->offset,
+                                                         element2->offset);
+      if (diff.is_diff_certain && diff.diff_range != 0) {
+        return false;
+      }
+    }
+    return irpass::analysis::maybe_same_address(base1, base2);
+  }
+
+  // Whether |loop| accesses the memory of |ptr| through another pointer, for
+  // example a whole matrix next to one component, and one of the two writes.
+  // A local copy of |ptr| would miss the write or hide it. A deactivation of
+  // the cell of |ptr| writes zero to it.
+  bool has_overlapping_access(Stmt *ptr, Block *loop) {
+    auto [it, inserted] =
+        has_overlapping_access_.try_emplace(std::make_pair(ptr, loop), false);
+    if (inserted) {
+      auto &accesses = accesses_in(loop);
+      for (auto *deactivation : loop_deactivations_[loop]) {
+        if (irpass::analysis::may_deactivate(deactivation, ptr)) {
+          it->second = true;
+          return true;
+        }
+      }
+      auto own = accesses.find(ptr);
+      const bool ptr_written = own != accesses.end() && own->second;
+      for (auto &[other, other_written] : accesses) {
+        if (other != ptr && (ptr_written || other_written) &&
+            may_overlap(ptr, other)) {
+          it->second = true;
+          break;
+        }
+      }
+    }
+    return it->second;
+  }
+
   std::optional<int> find_cache_depth_if_cacheable(Stmt *operand,
                                                    Block *current_scope) {
     if (is_dynamically_indexed(operand)) {
+      return std::nullopt;
+    }
+    // A quantised place holds a stored value converted; a local copy would
+    // hold it unconverted.
+    if (contains_quant_type(operand->ret_type.ptr_removed())) {
       return std::nullopt;
     }
     if (!is_offload_unique(operand)) {
@@ -209,7 +316,8 @@ class CacheLoopInvariantGlobalVars : public LoopInvariantDetector {
     }
     std::optional<int> depth;
     for (int n = loop_blocks.size() - 1; n > 0; n--) {
-      if (is_operand_loop_invariant(operand, current_scope, n)) {
+      if (is_operand_loop_invariant(operand, current_scope, n) &&
+          !has_overlapping_access(operand, loop_blocks[n])) {
         depth = n;
       } else {
         break;

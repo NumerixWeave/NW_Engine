@@ -8,6 +8,7 @@
 #include <ostream>
 #include <queue>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -176,6 +177,9 @@ enum class LoadMetadataError {
   kCorrupted,
   kFileNotFound,
   kVersionNotMatched,
+  // The file may exist but could not be read, so its contents are unknown.
+  // Callers must neither replace it nor remove the files it lists.
+  kUnavailable,
 };
 
 template <typename MetadataType>
@@ -183,9 +187,18 @@ inline LoadMetadataError load_metadata_with_checking(
     MetadataType &result,
     const std::string &filepath) {
   std::ifstream in(filepath, std::ios::binary | std::ios::ate);
+  auto unavailable = [&] {
+    TI_DEBUG("Offline cache metadata file {} could not be read", filepath);
+    return LoadMetadataError::kUnavailable;
+  };
   if (!in) {
-    TI_DEBUG("Offline cache metadata file {} not found or unreadable",
-             filepath);
+    // A stream does not say why it failed to open. Only a path that is known
+    // to be absent counts as missing.
+    std::error_code ec;
+    if (std::filesystem::status(filepath, ec).type() !=
+        std::filesystem::file_type::not_found)
+      return unavailable();
+    TI_DEBUG("Offline cache metadata file {} not found", filepath);
     return LoadMetadataError::kFileNotFound;
   }
 
@@ -198,6 +211,8 @@ inline LoadMetadataError load_metadata_with_checking(
     return LoadMetadataError::kCorrupted;
   };
   const std::streamoff size = in.tellg();
+  if (size < 0)
+    return unavailable();
   std::vector<uint8> bytes;
   constexpr std::size_t digest_size = 64;
   constexpr bool fork_layout = uses_fork_metadata_layout<MetadataType>::value;
@@ -205,16 +220,22 @@ inline LoadMetadataError load_metadata_with_checking(
                             (fork_layout ? sizeof(std::size_t) + digest_size
                                          : 0);
   if (size < static_cast<std::streamoff>(min_size) ||
-      static_cast<uint64_t>(size) > bytes.max_size())
-    return corrupted();
+      static_cast<uint64_t>(size) > bytes.max_size()) {
+    // Some systems open a directory for reading and report a size for it.
+    std::error_code ec;
+    return std::filesystem::is_regular_file(filepath, ec) ? corrupted()
+                                                          : unavailable();
+  }
   try {
     bytes.resize(static_cast<std::size_t>(size));
   } catch (const std::bad_alloc &) {
-    return corrupted();
+    return unavailable();
   }
+  // Writers replace the file by rename, so an open file keeps its length and
+  // a short read is an I/O error, not damage.
   in.seekg(0);
   if (!in.read(reinterpret_cast<char *>(bytes.data()), size))
-    return corrupted();
+    return unavailable();
   auto length = bytes.size();
   if constexpr (fork_layout) {
     // Verify the whole JIT payload before the serializer reads any field.
@@ -325,7 +346,9 @@ class CacheCleaner {
     if (policy == (std::size_t)NotClean) {
       return;
     }
-    if (!taichi::path_exists(path)) {
+    // A directory that cannot be examined is left alone, like a missing one.
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
       return;
     }
 
@@ -351,24 +374,35 @@ class CacheCleaner {
 
       using Error = LoadMetadataError;
       Error error = load_metadata_with_checking(cache_data, metadata_file);
-      if (error == Error::kFileNotFound) {
+      if (error == Error::kFileNotFound || error == Error::kUnavailable) {
         return;
       } else if (error == Error::kCorrupted ||
                  error == Error::kVersionNotMatched) {
         if (policy &
             CleanOldVersion) {  // Remove cache files and metadata files
+          // List the files first: once the index is gone, nothing would lead a
+          // later run back to files that could not be listed now.
+          std::vector<std::string> cache_files;
+          for (std::filesystem::directory_iterator it(path, ec), end;
+               !ec && it != end; it.increment(ec)) {
+            const auto name = it->path().filename().string();
+            std::error_code status_error;
+            if (!it->is_directory(status_error) &&
+                Utils::is_valid_cache_file(config, name))
+              cache_files.push_back(name);
+          }
+          if (ec) {
+            TI_WARN("Could not list {}: {}. Skipping offline cache cleaning.",
+                    path, ec.message());
+            return;
+          }
           TI_DEBUG("Removing all cache files");
           if (taichi::remove(metadata_file)) {
             if (!config.debugging_metadata_filename.empty())
               taichi::remove(debugging_metadata_file);
             Utils::remove_other_files(config);
-            bool success = taichi::traverse_directory(
-                config.path, [&config](const std::string &name, bool is_dir) {
-                  if (!is_dir && Utils::is_valid_cache_file(config, name)) {
-                    taichi::remove(taichi::join_path(config.path, name));
-                  }
-                });
-            TI_ASSERT(success);
+            for (const auto &name : cache_files)
+              taichi::remove(taichi::join_path(path, name));
           }
         }
         return;

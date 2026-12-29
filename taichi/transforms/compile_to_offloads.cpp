@@ -1,3 +1,4 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 
 #include "taichi/ir/ir.h"
 #include "taichi/ir/transforms.h"
@@ -73,6 +74,16 @@ void compile_to_offloads(IRNode *ir,
   irpass::analysis::gather_func_store_dests(ir);
   irpass::compile_taichi_functions(ir, config, Function::IRStage::OptimizedIR);
   irpass::analysis::gather_func_store_dests(ir);
+
+  // The gradient passes keep the values of a variable that changes in a loop on
+  // a stack, and which variables need one depends on how they are read. They
+  // get the variables as written.
+  // This runs before eliminate_immutable_local_vars, which can move the load of
+  // a copied matrix out of the block of the copy.
+  if (autodiff_mode == AutodiffMode::kNone) {
+    irpass::eliminate_local_matrix_copies(ir);
+    print("Local matrix copies eliminated");
+  }
 
   irpass::eliminate_immutable_local_vars(ir);
   print("Immutable local vars eliminated");
@@ -380,6 +391,11 @@ void compile_function(IRNode *ir,
       irpass::frontend_type_check(ir);
       irpass::lower_ast(ir);
       print("Lowered");
+    }
+
+    if (autodiff_mode == AutodiffMode::kNone) {
+      irpass::eliminate_local_matrix_copies(ir);
+      print("Local matrix copies eliminated");
     }
 
     // Removes MatrixOfMatrixPtrStmt & MatrixOfGlobalPtrStmt

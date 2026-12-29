@@ -1,7 +1,30 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include <taichi/system/timeline.h>
 #include "taichi/program/parallel_executor.h"
 
 namespace taichi::lang {
+
+ParallelExecutor::TaskGroup::~TaskGroup() {
+  std::unique_lock<std::mutex> lock(executor_.mut_);
+  executor_.flush_cv_.wait(lock, [this] { return num_pending_ == 0; });
+}
+
+void ParallelExecutor::TaskGroup::enqueue(const TaskType &func) {
+  executor_.enqueue(func, this);
+}
+
+void ParallelExecutor::TaskGroup::wait() {
+  std::exception_ptr error;
+  {
+    std::unique_lock<std::mutex> lock(executor_.mut_);
+    executor_.flush_cv_.wait(lock, [this] { return num_pending_ == 0; });
+    std::swap(error, error_);
+  }
+  if (error) {
+    std::rethrow_exception(error);
+  }
+}
 
 ParallelExecutor::ParallelExecutor(const std::string &name, int num_threads)
     : name_(name),
@@ -29,10 +52,17 @@ ParallelExecutor::~ParallelExecutor() {
   if (num_threads_ <= 0) {
     return;
   }
-  flush();
+  bool has_error;
   {
-    auto _ = std::lock_guard<std::mutex>(mut_);
+    std::unique_lock<std::mutex> lock(mut_);
+    flush_cv_.wait(lock, [this] { return flush_cv_cond(); });
+    has_error = ungrouped_.error_ != nullptr;
+    ungrouped_.error_ = nullptr;
     status_ = ExecutorStatus::finalized;
+  }
+  if (has_error) {
+    TI_WARN("A task of the executor {} failed, and nobody asked for its error.",
+            name_);
   }
   // Signal the workers that they need to shutdown.
   worker_cv_.notify_all();
@@ -42,13 +72,18 @@ ParallelExecutor::~ParallelExecutor() {
 }
 
 void ParallelExecutor::enqueue(const TaskType &func) {
+  enqueue(func, &ungrouped_);
+}
+
+void ParallelExecutor::enqueue(const TaskType &func, TaskGroup *group) {
   if (num_threads_ <= 0) {
     func();
     return;
   }
   {
     std::lock_guard<std::mutex> _(mut_);
-    task_queue_.push_back(func);
+    task_queue_.push_back({func, group});
+    group->num_pending_++;
   }
   worker_cv_.notify_all();
 }
@@ -57,9 +92,14 @@ void ParallelExecutor::flush() {
   if (num_threads_ <= 0) {
     return;
   }
-  std::unique_lock<std::mutex> lock(mut_);
-  while (!flush_cv_cond()) {
-    flush_cv_.wait(lock);
+  std::exception_ptr error;
+  {
+    std::unique_lock<std::mutex> lock(mut_);
+    flush_cv_.wait(lock, [this] { return flush_cv_cond(); });
+    std::swap(error, ungrouped_.error_);
+  }
+  if (error) {
+    std::rethrow_exception(error);
   }
 }
 
@@ -94,25 +134,43 @@ void ParallelExecutor::worker_loop() {
       }
       // So long as |task_queue| is not empty, we keep running.
       if (!task_queue_.empty()) {
-        auto task = task_queue_.front();
+        auto task = std::move(task_queue_.front());
         running_threads_++;
         task_queue_.pop_front();
+        const bool skip = task.group->error_ != nullptr;
         lock.unlock();
 
-        // Run the task
-        task();
+        // An exception must not leave this thread, which would end the
+        // process. It is kept for the thread that waits for the group.
+        std::exception_ptr error;
+        if (!skip) {
+          try {
+            task.func();
+          } catch (...) {
+            error = std::current_exception();
+          }
+        }
+        // What the task holds may refer to the caller, which can leave as
+        // soon as the task is counted as finished.
+        task.func = nullptr;
 
         lock.lock();
         running_threads_--;
+        if (error && !task.group->error_) {
+          task.group->error_ = std::move(error);
+        }
+        task.group->num_pending_--;
+        notify_flush_cv = task.group->num_pending_ == 0;
       }
-      notify_flush_cv = flush_cv_cond();
+      notify_flush_cv |= flush_cv_cond();
       if (status_ == ExecutorStatus::finalized && task_queue_.empty()) {
         done = true;
       }
     }
     if (notify_flush_cv) {
-      // It is fine to notify |flush_cv_| while nobody is waiting on it.
-      flush_cv_.notify_one();
+      // It is fine to notify |flush_cv_| while nobody is waiting on it. The
+      // threads waiting on it wait for different groups.
+      flush_cv_.notify_all();
     }
   }
 }

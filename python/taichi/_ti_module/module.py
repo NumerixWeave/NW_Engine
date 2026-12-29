@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import argparse
 import runpy
 from pathlib import Path
@@ -8,7 +9,7 @@ from taichi.aot._export import _aot_kernels
 from taichi.aot.conventions.gfxruntime140 import GfxRuntime140
 from taichi.aot.module import Module
 from taichi.types.ndarray_type import NdarrayType
-from taichi.types.primitive_types import integer_type_ids, real_type_ids
+from taichi.types.primitive_types import canonical_type, integer_type_ids, real_type_ids
 from taichi.types.texture_type import RWTextureType, TextureType
 
 import taichi
@@ -102,6 +103,7 @@ def module_build_impl(a):
             template_args = {}
             for k, v in record.template_types.items():
                 print(f"    - {k}: {v}")
+                v = canonical_type(v)
                 # TODO: (penguinliong) Remove this hack. It's not properly
                 # working with unusual numeric types like f16 or i64.
                 if isinstance(v, int) or id(v) in integer_type_ids:

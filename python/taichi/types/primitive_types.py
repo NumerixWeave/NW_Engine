@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 from taichi._lib import core as ti_python_core
 
 # ========================================
@@ -171,6 +172,23 @@ integer_type_ids = [id(t) for t in integer_types]
 
 all_types = real_types + integer_types
 type_ids = [id(t) for t in all_types]
+
+
+def canonical_type(tp):
+    """The object of this module for a primitive type equal to ``tp``; any other ``tp`` unchanged.
+
+    A data type that comes back from C++ (``field.dtype``) or from a pickle is
+    a new Python object. It equals the one here but is not in the lists of ids
+    above, which argument passing uses because comparing types is slow.
+    Everything a user gives as a type goes through this function before its
+    id is looked up.
+    """
+    if type(tp) is ti_python_core.DataType:
+        for known in all_types:
+            if tp == known:
+                return known
+    return tp
+
 
 __all__ = [
     "float32",

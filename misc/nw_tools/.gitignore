@@ -1,0 +1,3 @@
+# Default outputs of the tools (results stay out of the tree).
+local-solver-bench/out/
+callsite-sweep/profiles-*/

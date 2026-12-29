@@ -1,8 +1,11 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/analysis.h"
 #include "taichi/transforms/make_mesh_block_local.h"
+#include "taichi/inc/constants.h"
 
 namespace taichi::lang {
 
@@ -96,13 +99,35 @@ void MakeMeshBlockLocal::replace_global_ptrs(SNode *snode) {
   auto dtype_size = data_type_size(data_type);
   auto offset_in_bytes = attr_bls_offset_in_bytes_.find(snode)->second;
 
+  // A field that is not an attribute of the mesh may be indexed by its
+  // elements.
+  auto attribute = offload_->mesh->attribute_names.find(snode);
+  auto description = attribute != offload_->mesh->attribute_names.end()
+                         ? fmt::format("attribute {} of", attribute->second)
+                         : fmt::format("field {} indexed by", snode->name);
+
   std::vector<GlobalPtrStmt *> global_ptrs;
+  auto is_cached_ptr = [&](Stmt *stmt) {
+    auto global_ptr = stmt->cast<GlobalPtrStmt>();
+    return global_ptr && global_ptr->snode == snode &&
+           global_ptr->indices[0]->is<MeshIndexConversionStmt>();
+  };
   irpass::analysis::gather_statements(offload_->body.get(), [&](Stmt *stmt) {
-    if (auto global_ptr = stmt->cast<GlobalPtrStmt>()) {
-      if (global_ptr->snode == snode &&
-          global_ptr->indices[0]->is<MeshIndexConversionStmt>()) {
-        global_ptrs.push_back(global_ptr);
-      }
+    // A vector or matrix attribute whose components share a dense node is
+    // reached through a pointer to its first component, as a whole tensor or
+    // with an offset. Both would leave the slot of one scalar in the cache.
+    auto matrix_ptr = stmt->cast<MatrixPtrStmt>();
+    TI_ERROR_IF(
+        (is_cached_ptr(stmt) &&
+         stmt->ret_type.ptr_removed()->is<TensorType>()) ||
+            (matrix_ptr && is_cached_ptr(matrix_ptr->origin)),
+        "The {} the {} of a mesh is a vector or matrix, and the "
+        "patch-local cache of a mesh-for holds scalar attributes only. Place "
+        "one scalar attribute per component, or leave this one out of "
+        "ti.mesh_local().",
+        description, mesh::element_type_name(element_type_));
+    if (is_cached_ptr(stmt)) {
+      global_ptrs.push_back(stmt->as<GlobalPtrStmt>());
     }
     return false;
   });
@@ -649,6 +674,30 @@ void MakeMeshBlockLocal::run(OffloadedStmt *offload,
   }
 
   MakeMeshBlockLocal(offload, config);
+
+  // The cache is one static shared array, and CUDA limits those of a block.
+  if (config.arch == Arch::cuda &&
+      offload->bls_size > cuda_dynamic_shared_array_threshold_bytes) {
+    std::string patch_sizes;
+    for (auto type :
+         {mesh::MeshElementType::Vertex, mesh::MeshElementType::Edge,
+          mesh::MeshElementType::Face, mesh::MeshElementType::Cell}) {
+      auto num = offload->mesh->patch_max_element_num.find(type);
+      if (num != offload->mesh->patch_max_element_num.end()) {
+        patch_sizes += fmt::format("{}{} {}", patch_sizes.empty() ? "" : ", ",
+                                   num->second, mesh::element_type_name(type));
+      }
+    }
+    TI_ERROR(
+        "The patch-local cache of a mesh-for in kernel {} needs {} bytes of "
+        "shared memory per block, and the limit is {}. For the largest patch "
+        "({}) it holds the cached attributes and the index maps of the "
+        "elements reached through relations; the index maps are cached also "
+        "without ti.mesh_local(). Build the mesh with smaller patches, or name "
+        "fewer attributes in ti.mesh_local() if it names any.",
+        kernel_name, offload->bls_size,
+        cuda_dynamic_shared_array_threshold_bytes, patch_sizes);
+  }
 }
 
 namespace irpass {

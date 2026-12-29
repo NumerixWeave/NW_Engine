@@ -1,4 +1,6 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -173,7 +175,11 @@ def _test_polar_decomp(dim, dt):
         for j in range(dim):
             m[None][i, j] = V(i, j)
 
-    polar()
+    if dim == 3:
+        with pytest.warns(DeprecationWarning, match="ti.nw.spectral.polar3"):
+            polar()
+    else:
+        polar()
 
     tol = 5e-5 if dt == ti.f32 else 1e-12
 
@@ -414,3 +420,50 @@ def test_diag():
                 assert m1[None][i, j] == test_utils.approx(1.4)
             else:
                 assert m1[None][i, j] == 0.0
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@test_utils.test(arch=ti.cpu)
+def test_decomposition_warnings(dim):
+    @ti.func
+    def factor():
+        a = ti.Matrix.identity(ti.f32, dim)
+        r, p = ti.polar_decompose(a)
+        u, s, v = ti.svd(a)
+        e, q = ti.sym_eig(a)
+        return (r @ p)[0, 0] + (u @ s @ v.transpose())[0, 0] + e.sum()
+
+    @ti.kernel
+    def run() -> ti.f32:
+        return factor() + factor()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        for _ in range(2):
+            assert run() == pytest.approx(2 * (dim + 2), abs=1e-4)
+    notices = [w for w in caught if w.category is DeprecationWarning]
+    expected = ["polar3", "svd3", "sym_eig3"] if dim == 3 else []
+    assert len(notices) == len(expected)
+    for notice, name in zip(notices, expected):
+        assert "ti.nw.spectral." + name in str(notice.message)
+        assert notice.filename == __file__
+
+
+@test_utils.test(arch=ti.cpu)
+def test_real_func_decomposition_sites():
+    @ti.real_func
+    def factor(x: ti.f32) -> ti.f32:
+        a = ti.Matrix.identity(ti.f32, 3) * x
+        r, p = ti.polar_decompose(a)
+        u, s = ti.polar_decompose(a)
+        return (r @ p + u @ s)[0, 0]
+
+    @ti.kernel
+    def run() -> ti.f32:
+        return factor(1.0) + factor(2.0)
+
+    with pytest.warns(DeprecationWarning, match="ti.nw.spectral.polar3") as caught:
+        assert run() == pytest.approx(6.0, abs=1e-4)
+        assert run() == pytest.approx(6.0, abs=1e-4)
+    assert len(caught) == 2
+    assert caught[1].lineno == caught[0].lineno + 1

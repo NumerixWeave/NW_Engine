@@ -8,6 +8,7 @@
 #include "taichi/ir/mesh.h"
 #include "taichi/ir/type.h"
 #include "taichi/ir/type_utils.h"
+#include "taichi/program/compile_config.h"
 #include "taichi/program/function.h"
 #include "taichi/program/program.h"
 
@@ -56,8 +57,11 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
   using IRVisitor::visit;
 
  public:
-  ASTSerializer(std::ostream *os, Arch arch)
-      : ExpressionVisitor(false), os_(os), arch_(arch) {
+  ASTSerializer(std::ostream *os, const CompileConfig &config)
+      : ExpressionVisitor(false),
+        os_(os),
+        arch_(config.arch),
+        emit_traces_(compiled_code_quotes_source(config)) {
     this->allow_undefined_visitor = false;
   }
 
@@ -446,8 +450,8 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
     emit(stmt->inputs);
   }
 
-  static bool run(IRNode *ast, std::ostream *os, Arch arch) {
-    ASTSerializer serializer(os, arch);
+  static bool run(IRNode *ast, std::ostream *os, const CompileConfig &config) {
+    ASTSerializer serializer(os, config);
     ast->accept(&serializer);
     serializer.emit_dependencies();
     return serializer.ptx_safe_;
@@ -538,6 +542,20 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
     emit(offset);
   }
 
+  // Every statement and expression has a trace of its own: that of an inlined
+  // function names the function, not the kernel. Many share one, so each text
+  // is written once and then referred to by its number.
+  void emit_trace(const std::string &trace) {
+    if (!emit_traces_) {
+      return;
+    }
+    auto [iter, is_new] = trace_ids_.try_emplace(trace, trace_ids_.size());
+    emit(iter->second);
+    if (is_new) {
+      emit(trace);
+    }
+  }
+
   void emit(Function *func) {
     // A real function can have an opaque serialized body.
     ptx_safe_ = false;
@@ -575,7 +593,14 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
   }
 
   void emit(const mesh::MeshLocalRelation &r) {
-    emit(r.fixed);
+    if (r.size > 0) {
+      // The generated code holds this size. The tag 2 differs from both values
+      // of `fixed`, and a mesh of simplices keeps the key without a size.
+      emit(static_cast<std::uint8_t>(2));
+      emit(r.size);
+    } else {
+      emit(r.fixed);
+    }
     emit(r.value);
     emit(r.patch_offset);
     emit(r.offset);
@@ -620,6 +645,7 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
       emit(e->get_flattened_stmt());
       emit(e->attributes);
       emit(e->ret_type);
+      emit_trace(e->get_tb());
       expr.expr->accept(this);
     } else {
       emit(ExprOpCode::NIL);
@@ -632,6 +658,7 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
       emit(stmt->erased);
       emit(stmt->fields_registered);
       emit(stmt->ret_type);
+      emit_trace(stmt->get_tb());
       stmt->accept(this);
     } else {
       emit(StmtOpCode::NIL);
@@ -696,6 +723,9 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
   // Backend the key is for; it decides what the default inline policy of a
   // native tensor operation means.
   Arch arch_;
+  // Whether the traces are part of the key; see compiled_code_quotes_source().
+  bool emit_traces_;
+  std::unordered_map<std::string, std::size_t> trace_ids_;
   bool ptx_safe_{true};
   std::vector<const SNode *> snode_tree_roots_;
   std::unordered_map<const SNode *, std::string> snode_key_cache_;
@@ -705,8 +735,10 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
 
 }  // namespace
 
-bool gen_offline_cache_key(IRNode *ast, std::ostream *os, Arch arch) {
-  return ASTSerializer::run(ast, os, arch);
+bool gen_offline_cache_key(IRNode *ast,
+                           std::ostream *os,
+                           const CompileConfig &config) {
+  return ASTSerializer::run(ast, os, config);
 }
 
 }  // namespace taichi::lang

@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "engine": {
+    "distribution": "nw-engine",
+    "version": "@build",
+    "commit": "@build",
+    "capabilities_version": "@build",
+    "taichi_version": "@build"
+  },
+  "python": {"from": "Requires-Python"},
+  "packages": [
+    {
+      "name": "numpy",
+      "specifier": ""
+    },
+    {
+      "name": "colorama"
+    },
+    {
+      "name": "dill"
+    },
+    {
+      "name": "rich"
+    }
+  ],
+  "backends": {
+    "cuda": {
+      "platforms": ["Linux", "Windows"],
+      "libraries": [
+        {
+          "name": "cuda",
+          "linux": ["libcuda.so"],
+          "windows": ["nvcuda.dll"],
+          "min_version": "12.0",
+          "version_from": "cuDriverGetVersion"
+        }
+      ]
+    }
+  },
+  "features": {
+    "cuda_sparse": {
+      "arch": "cuda",
+      "note": "The engine opens these libraries when sparse CUDA features are used.",
+      "libraries": [
+        {
+          "name": "cusparse",
+          "linux": ["libcusparse.so.{major}", "libcusparse.so.{major-1}", "libcusparse.so"],
+          "windows": ["cusparse64_{major}.dll", "cusparse64_{major-1}.dll"]
+        },
+        {
+          "name": "cusolver",
+          "linux": ["libcusolver.so.{major}", "libcusolver.so.{major-1}", "libcusolver.so"],
+          "windows": ["cusolver64_{major}.dll", "cusolver64_{major-1}.dll"]
+        },
+        {
+          "name": "cublas",
+          "linux": ["libcublas.so.11", "libcublas.so.12", "libcublas.so.10", "libcublas.so"],
+          "windows": ["cublas64_11.dll", "cublas64_12.dll", "cublas64_10.dll"]
+        }
+      ]
+    },
+    "cudss": {
+      "arch": "cuda",
+      "driver_min": "13.0",
+      "env": ["TI_CUDSS_LIBRARY"],
+      "libraries": [
+        {
+          "name": "cudss",
+          "override_env": "TI_CUDSS_LIBRARY",
+          "linux": ["nvidia/cu13/lib/libcudss.so.1", "libcudss.so.1"],
+          "relative_to": "nvidia namespace package roots on sys.path",
+          "version": ">=1.0,<1.1",
+          "version_from": "cudssGetProperty"
+        },
+        {
+          "name": "cublas13",
+          "linux": ["libcublas.so.13"]
+        },
+        {
+          "name": "nvrtc13",
+          "linux": ["libnvrtc.so.13"]
+        },
+        {
+          "name": "cuda",
+          "linux": ["libcuda.so.1"]
+        }
+      ],
+      "pip_hint": "nvidia-cudss-cu13>=1.0,<1.1"
+    },
+    "mgpu": {
+      "arch": "cuda",
+      "env": ["NW_TIDIST_NCCL_LIB"],
+      "libraries": [
+        {
+          "name": "nccl",
+          "override_env": "NW_TIDIST_NCCL_LIB",
+          "linux": ["libnccl.so.2"],
+          "version": ">=2",
+          "version_from": "ncclGetVersion"
+        }
+      ],
+      "note": "The consumer's multi-GPU transport opens NCCL. The engine does not open it itself but lists it so one definition covers the multi-GPU environment."
+    }
+  },
+  "platform": {
+    "wheel_tags": {"from": "WHEEL Tag"},
+    "glibc_min": {"from": "WHEEL Tag"}
+  }
+}

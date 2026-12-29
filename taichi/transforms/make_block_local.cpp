@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
@@ -52,6 +54,10 @@ void make_block_local_offload(OffloadedStmt *offload,
 
   bool debug = config.debug;
 
+  // Not safe for matrix fields in AOS layout: a pad is made for each flagged
+  // place and holds values of its scalar type, but a pointer to a whole matrix
+  // names only the first place. That pointer is redirected into the pad of the
+  // first component, and accesses through components are not analysed.
   auto pads = irpass::initialize_scratch_pad(offload);
 
   std::size_t bls_offset_in_bytes = 0;

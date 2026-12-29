@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
 
 #include "llvm/IR/Module.h"
@@ -71,8 +73,14 @@ void LlvmProgramImpl::materialize_snode_tree(SNodeTree *tree,
 
   TI_ASSERT(cache_data_->fields.find(snode_tree_id) !=
             cache_data_->fields.end());
-  initialize_llvm_runtime_snodes(cache_data_->fields.at(snode_tree_id),
-                                 result_buffer);
+  try {
+    initialize_llvm_runtime_snodes(cache_data_->fields.at(snode_tree_id),
+                                   result_buffer);
+  } catch (...) {
+    // The next tree gets this id, and cache_field() keeps an entry it finds.
+    cache_data_->fields.erase(snode_tree_id);
+    throw;
+  }
 }
 
 std::unique_ptr<AotModuleBuilder> LlvmProgramImpl::make_aot_module_builder(

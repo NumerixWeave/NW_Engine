@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 import taichi as ti
-from taichi.nw import _native
+from taichi.nw import _native, _native_table
 from tests import test_utils
 
 NATIVE_ARCHS = [ti.cpu, ti.cuda]
@@ -41,7 +41,10 @@ def _factor(a):
 
 def test_operation_ids_only_grow():
     """Operations are numbered in table order and new ones are appended, so
-    the id of an existing operation never changes."""
+    the id of an existing operation never changes. The generated operations
+    come last, in the order of ``_native_order.py``."""
+    generated = [entry["name"] for entry in _native_table.GENERATED]
+    assert generated[:2] == ["inverse3_det", "pk1_to_pk2_pullback"]
     from taichi._lib import core as _ti_core  # pylint: disable=import-outside-toplevel
 
     assert _ti_core.nw_tensor_op_names() == [
@@ -63,6 +66,11 @@ def test_operation_ids_only_grow():
         "lu_solve_mat",
         "lu_solve_unscaled",
         "tensor4_mode2",
+        "lu_factor_solve_vec",
+        "lu_factor_rolled",
+        "lu_solve_vec_rolled",
+        "lu_row_scaled_solve",
+        *generated,
     ]
     assert _ti_core.nw_native_abi_version() == 1
 

@@ -195,6 +195,10 @@ class ConstantFold : public BasicStmtVisitor {
                                                            ConstStmt *operand,
                                                            DataType dst_type) {
     if (stmt->is_cast() && stmt->op_type == UnaryOpType::cast_bits) {
+      // An f16 constant holds an f32 value, not the bits of the f16.
+      if (dst_type->is_primitive(PrimitiveTypeID::f16) ||
+          operand->val.dt->is_primitive(PrimitiveTypeID::f16))
+        return std::nullopt;
       TypedConstant new_constant(dst_type);
       new_constant.value_bits = operand->val.value_bits;
       return new_constant;

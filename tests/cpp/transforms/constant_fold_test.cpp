@@ -1,7 +1,10 @@
 // Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 
+#include <cstring>
 #include <memory>
+#include <new>
 #include <string>
+#include <utility>
 
 #include "gtest/gtest.h"
 
@@ -108,6 +111,38 @@ TEST_F(ConstantFoldTest, UnaryBitCast) {
 
   EXPECT_NEAR(ir->as<Block>()->statements[1]->as<ConstStmt>()->val.val_float(),
               1.4013e-45, 1e-3);
+}
+
+TEST_F(ConstantFoldTest, UnaryBitCastDefinesAllBytes) {
+  // The operand is constructed in memory whose bytes are all 0xFF.
+  alignas(TypedConstant) unsigned char memory[sizeof(TypedConstant)];
+  std::memset(memory, 0xFF, sizeof(memory));
+  auto *one = new (memory) TypedConstant(1.0f);
+
+  auto block = std::make_unique<Block>();
+  auto *operand = block->push_back<ConstStmt>(*one);
+  auto *cast = block->push_back<UnaryOpStmt>(UnaryOpType::cast_bits, operand);
+  cast->as<UnaryOpStmt>()->cast_type = PrimitiveType::i32;
+  irpass::type_check(block.get(), CompileConfig());
+  irpass::constant_fold(block.get());
+
+  auto *folded = block->back()->cast<ConstStmt>();
+  ASSERT_NE(folded, nullptr);
+  EXPECT_EQ(folded->val.val_int32(), 0x3F800000);
+  EXPECT_EQ(folded->val.value_bits, 0x3F800000u);
+}
+
+TEST_F(ConstantFoldTest, UnaryBitCastOfF16IsNotFolded) {
+  for (auto [from, to] : {std::pair{PrimitiveType::f16, PrimitiveType::u16},
+                          std::pair{PrimitiveType::u16, PrimitiveType::f16}}) {
+    auto block = std::make_unique<Block>();
+    auto *operand = block->push_back<ConstStmt>(TypedConstant(from, 1));
+    auto *cast = block->push_back<UnaryOpStmt>(UnaryOpType::cast_bits, operand);
+    cast->as<UnaryOpStmt>()->cast_type = to;
+    irpass::type_check(block.get(), CompileConfig());
+    irpass::constant_fold(block.get());
+    EXPECT_TRUE(block->back()->is<UnaryOpStmt>());
+  }
 }
 
 TEST_F(ConstantFoldTest, UnaryAbs) {

@@ -1,4 +1,8 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
+
+#include <deque>
 
 #include "taichi/codegen/llvm/compiled_kernel_data.h"
 #include "taichi/runtime/llvm/kernel_launcher.h"
@@ -23,7 +27,9 @@ class KernelLauncher : public LLVM::KernelLauncher {
       const LLVM::CompiledKernelData &compiled) override;
 
  private:
-  std::vector<Context> contexts_;
+  // A deque, because a launch holds a reference to its context and registering
+  // another kernel must not move it.
+  std::deque<Context> contexts_;
 };
 
 }  // namespace cpu

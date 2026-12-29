@@ -1,7 +1,10 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include <algorithm>
 #include <functional>
 #include <iterator>
 #include <type_traits>
+#include <unordered_set>
 
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/ir.h"
@@ -102,25 +105,48 @@ void make_thread_local_offload(OffloadedStmt *offload) {
       offload->task_type != OffloadedTaskType::struct_for)
     return;
 
+  // Step 2 below replaces every use of a destination, so a matrix cannot move
+  // to thread-local storage while a component is addressed through the same
+  // pointer.
+  std::unordered_set<Stmt *> atomic_dests;
+  std::unordered_set<Stmt *> component_origins;
+  irpass::analysis::gather_statements(offload, [&](Stmt *stmt) {
+    if (auto *atomic = stmt->cast<AtomicOpStmt>()) {
+      atomic_dests.insert(atomic->dest);
+    } else if (auto *component = stmt->cast<MatrixPtrStmt>()) {
+      component_origins.insert(component->origin);
+    }
+    return false;
+  });
+
   std::vector<std::pair<Stmt *, AtomicOpType>> valid_reduction_values;
   {
     auto valid_global_ptrs = find_global_reduction_destinations<GlobalPtrStmt>(
-        offload, [](GlobalPtrStmt *dest) {
+        offload, [&](GlobalPtrStmt *dest) {
           // We can only optimized reductions to global ptrs with form like
           // loss[None] (0-D fields) for now.
           // No TLS on quant types.
-          return (dest->snode->type == SNodeType::place) &&
+          return component_origins.count(dest) == 0 &&
+                 (dest->snode->type == SNodeType::place) &&
                  dest->indices.empty() &&
                  (dest->ret_type.ptr_removed()->is<PrimitiveType>() ||
                   dest->ret_type.ptr_removed()->is<TensorType>());
         });
     auto valid_global_tmps =
         find_global_reduction_destinations<GlobalTemporaryStmt>(
-            offload, [](auto *) { return true; });
-    // gather dest of MatrixPtrStmt(GlobalPtrStmt, offset)
+            offload, [&](GlobalTemporaryStmt *dest) {
+              return component_origins.count(dest) == 0;
+            });
+    // Gather dest of MatrixPtrStmt(GlobalPtrStmt, offset). The epilogue runs
+    // after the loop, so neither the cell nor the component may depend on the
+    // iteration.
     auto valid_matrix_ptrs = find_global_reduction_destinations<MatrixPtrStmt>(
-        offload,
-        [](MatrixPtrStmt *dest) { return dest->origin->is<GlobalPtrStmt>(); });
+        offload, [&](MatrixPtrStmt *dest) {
+          auto *origin = dest->origin->cast<GlobalPtrStmt>();
+          return origin && origin->indices.empty() &&
+                 dest->offset->is<ConstStmt>() &&
+                 atomic_dests.count(origin) == 0;
+        });
 
     std::copy(valid_global_ptrs.begin(), valid_global_ptrs.end(),
               std::back_inserter(valid_reduction_values));

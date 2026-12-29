@@ -28,6 +28,7 @@ handles the forms the two lists use.
 import argparse
 import ctypes
 import importlib.util
+import json
 import os
 import platform
 import re
@@ -51,9 +52,21 @@ IMPORT_NAMES = {
     "scikit-build": "skbuild",
 }
 
-# The CUDA libraries opened by taichi/rhi/cuda/cuda_driver.cpp and the tests
-# that need each of them. The driver is needed by every CUDA test.
-CUDA_LIBRARIES = ("cuda", "cusparse", "cusolver", "cublas")
+
+def _cuda_libraries():
+    path = os.path.join(ROOT, "python", "taichi", "nw", "env_definition.json")
+    try:
+        with open(path, encoding="utf-8") as stream:
+            definition = json.load(stream)
+    except FileNotFoundError:
+        raise SystemExit(f"Missing environment definition at {path}. Run check_env.py in the source tree.") from None
+    driver = definition["backends"]["cuda"]["libraries"]
+    sparse = definition["features"]["cuda_sparse"]["libraries"]
+    return {lib["name"]: lib for lib in driver + sparse}
+
+
+_CUDA_PATTERNS = _cuda_libraries()
+CUDA_LIBRARIES = tuple(_CUDA_PATTERNS)
 
 _SPARSE_GPU_TESTS = [
     "tests/python/test_sparse_matrix.py::test_gpu_sparse_matrix",
@@ -265,23 +278,12 @@ def check_requirements(purpose: str, root: str = ROOT, environment: Optional[dic
 
 
 def cuda_library_names(library: str, driver_major: Optional[int], system: str) -> List[str]:
-    """Return the file names the CUDA backend tries for `library`, in order.
-
-    The driver is `libcuda.so` / `nvcuda.dll`. cuSPARSE and cuSOLVER are
-    tried for the driver's major version and the one before it, cuBLAS for
-    11, 12 and 10; on Linux the unversioned `.so` is tried last.
-    """
-    if library == "cuda":
-        return ["nvcuda.dll"] if system == "Windows" else ["libcuda.so"]
-    if library == "cublas":
-        versions = [11, 12, 10]
-    elif driver_major is None:
-        return []
-    else:
-        versions = [driver_major, driver_major - 1]
-    if system == "Windows":
-        return [f"{library}64_{v}.dll" for v in versions]
-    return [f"lib{library}.so.{v}" for v in versions] + [f"lib{library}.so"]
+    """Expand the source definition's file names in backend search order."""
+    patterns = _CUDA_PATTERNS[library]["windows" if system == "Windows" else "linux"]
+    if driver_major is None:
+        # Version-dependent libraries require a driver even for the unversioned fallback.
+        return [] if any("{major" in name for name in patterns) else list(patterns)
+    return [name.replace("{major}", str(driver_major)).replace("{major-1}", str(driver_major - 1)) for name in patterns]
 
 
 Loader = Callable[[str], object]

@@ -1,9 +1,14 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/analysis/gather_uniquely_accessed_pointers.h"
 #include "taichi/ir/ir.h"
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/visitors.h"
+#include "taichi/program/callable.h"
 #include <algorithm>
+#include <map>
+#include <optional>
 
 namespace taichi::lang {
 
@@ -203,6 +208,191 @@ class UniquelyAccessedSNodeSearcher : public BasicStmtVisitor {
   // Search for MatrixPtrstmt that are uniquely accessed.
   std::unordered_set<MatrixPtrStmt *> accessed_matrix_pointer_;
 
+  // Pointers that reach more places than the one of their SNode: a pointer to
+  // a whole matrix and a component with a run-time index. Maps the SNode of
+  // the first component to the SNodes of the others.
+  std::unordered_map<const SNode *, std::unordered_set<const SNode *>>
+      also_reached_;
+
+  // Places and ndarrays that a called function may store to. The function can
+  // reach any cell of them.
+  std::unordered_set<const SNode *> stored_places_in_calls_;
+  std::vector<std::vector<int>> arrays_in_calls_;
+
+  // The kernel whose parameters declare the array arguments, if the task is
+  // in one.
+  const Callable *callable_{nullptr};
+
+  static const Callable *enclosing_callable(Stmt *stmt) {
+    Block *block = stmt->parent;
+    while (block != nullptr) {
+      if (auto *callable = block->parent_callable()) {
+        return callable;
+      }
+      Stmt *owner = block->parent_stmt();
+      block = owner == nullptr ? nullptr : owner->parent;
+    }
+    return nullptr;
+  }
+
+  void check_calls() {
+    for (auto *place : stored_places_in_calls_) {
+      accessed_pointer_[place] = nullptr;
+    }
+    for (auto &arg_id : arrays_in_calls_) {
+      accessed_arr_pointer_[arg_id] = nullptr;
+    }
+  }
+
+  // The number of dimensions that the array argument of |ptr| is declared
+  // with, its ndim and the dimensions of its element together, or nothing
+  // when the task is not in a callable that declares it. scalarize flattens
+  // the element shape of an ExternalPtrStmt to one dimension, so the pointer
+  // itself does not tell.
+  std::optional<std::size_t> declared_total_dim(ExternalPtrStmt *ptr) const {
+    if (callable_ == nullptr) {
+      return std::nullopt;
+    }
+    auto parameter = callable_->nested_parameters.find(
+        ptr->base_ptr->as<ArgLoadStmt>()->arg_id);
+    if (parameter == callable_->nested_parameters.end() ||
+        !parameter->second.is_array) {
+      return std::nullopt;
+    }
+    return parameter->second.total_dim;
+  }
+
+  // Whether no other iteration can reach the element |ptr1| of one array
+  // argument through the element |ptr2| of another. One array has one scalar
+  // type and one number of dimensions, element dimensions included, so
+  // arguments that differ in either are separate arrays. Otherwise the two
+  // must be at the same loop-unique indices in arrays of the same layout:
+  // the same ndim, element shape and element type. In one array, or in
+  // arrays that do not overlap, two iterations then reach different
+  // elements through them.
+  bool separate_from_other_iterations(ExternalPtrStmt *ptr1,
+                                      ExternalPtrStmt *ptr2) const {
+    DataType type1 = ptr1->ret_type.ptr_removed();
+    DataType type2 = ptr2->ret_type.ptr_removed();
+    if (type1.get_element_type() != type2.get_element_type()) {
+      return true;
+    }
+    auto total_dim1 = declared_total_dim(ptr1);
+    auto total_dim2 = declared_total_dim(ptr2);
+    if (total_dim1 && total_dim2 && *total_dim1 != *total_dim2) {
+      return true;
+    }
+    if (ptr1->ndim != ptr2->ndim ||
+        ptr1->element_shape != ptr2->element_shape ||
+        ptr1->indices.size() != ptr2->indices.size() || type1 != type2) {
+      return false;
+    }
+    for (int axis = 0; axis < (int)ptr1->indices.size(); axis++) {
+      Stmt *index1 = ptr1->indices[axis];
+      Stmt *index2 = ptr2->indices[axis];
+      if ((loop_unique_stmt_searcher_.is_partially_loop_unique(index1) ||
+           loop_unique_stmt_searcher_.is_partially_loop_unique(index2)) &&
+          !irpass::analysis::same_value(index1, index2)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Two array arguments can be one array, or views of one buffer. An element
+  // that only this iteration accesses through one argument could be written
+  // by another iteration through another argument. An array keeps its unique
+  // access when every other array argument that the task writes is a
+  // separate array by its scalar type or number of dimensions, or is written
+  // only at the same loop-unique element in an array of the same layout.
+  // This holds when the arguments are the same array or arrays that do not
+  // overlap; for different views of one buffer, such as x and x.reshape(m, n)
+  // or x[:-1] and x[1:], iterations may still reach one element through two
+  // arguments. Within an iteration, the alias analysis takes any two array
+  // arguments as possibly one memory.
+  void check_shared_storage(IRNode *root) {
+    // The elements written through each argument; nullptr for a write to an
+    // unknown element of it.
+    std::map<std::vector<int>, std::vector<ExternalPtrStmt *>> written;
+    irpass::analysis::gather_statements(root, [&](Stmt *stmt) {
+      for (auto *dest : irpass::analysis::get_store_destination(stmt)) {
+        Stmt *ptr = dest;
+        while (auto *component = ptr->cast<MatrixPtrStmt>()) {
+          ptr = component->origin;
+        }
+        if (auto *element = ptr->cast<ExternalPtrStmt>()) {
+          auto *loop_unique = loop_unique_stmt_searcher_
+                                      .is_ptr_indices_loop_unique(element)
+                                  ? element
+                                  : nullptr;
+          written[element->base_ptr->as<ArgLoadStmt>()->arg_id].push_back(
+              loop_unique);
+        } else if (auto *array = ptr->cast<ExternalTensorBasePtrStmt>()) {
+          written[array->arg_id].push_back(nullptr);
+        }
+      }
+      return false;
+    });
+    for (auto &[arg_id, accessed] : accessed_arr_pointer_) {
+      if (accessed == nullptr) {
+        continue;
+      }
+      for (auto &[other, elements] : written) {
+        if (other == arg_id) {
+          continue;
+        }
+        for (auto *element : elements) {
+          if (element == nullptr ||
+              !separate_from_other_iterations(accessed, element)) {
+            accessed = nullptr;
+            break;
+          }
+        }
+        if (accessed == nullptr) {
+          break;
+        }
+      }
+    }
+  }
+
+  // Whether both pointers access the same cell. Unlike
+  // definitely_same_address(), a whole matrix and one of its components
+  // count as the same: the address is as unique to the iteration for both.
+  static bool same_cell(GlobalPtrStmt *ptr1, GlobalPtrStmt *ptr2) {
+    if (!ptr1 || !ptr2 || ptr1->indices.size() != ptr2->indices.size())
+      return false;
+    for (int i = 0; i < (int)ptr1->indices.size(); i++) {
+      auto diff = irpass::analysis::value_diff_ptr_index(ptr1->indices[i],
+                                                         ptr2->indices[i]);
+      if (!diff.is_diff_certain || diff.diff_range != 0)
+        return false;
+    }
+    return true;
+  }
+
+  // The accesses above are recorded per SNode. Where a pointer to a matrix
+  // reaches a place that is also accessed on its own, both must access the
+  // same cell to be unique.
+  void check_reached_places() {
+    std::vector<const SNode *> not_unique;
+    for (auto &[first, others] : also_reached_) {
+      auto first_ptr = accessed_pointer_.find(first);
+      if (first_ptr == accessed_pointer_.end())
+        continue;
+      for (auto *other : others) {
+        auto other_ptr = accessed_pointer_.find(other);
+        if (other_ptr != accessed_pointer_.end() &&
+            !same_cell(first_ptr->second, other_ptr->second)) {
+          not_unique.push_back(first);
+          not_unique.push_back(other);
+        }
+      }
+    }
+    for (auto *snode : not_unique) {
+      accessed_pointer_[snode] = nullptr;
+    }
+  }
+
  public:
   using BasicStmtVisitor::visit;
 
@@ -211,11 +401,26 @@ class UniquelyAccessedSNodeSearcher : public BasicStmtVisitor {
     invoke_default_visitor = true;
   }
 
+  void visit(FuncCallStmt *stmt) override {
+    for (auto *dest : stmt->get_store_destination()) {
+      if (auto *array = dest->cast<ExternalTensorBasePtrStmt>()) {
+        arrays_in_calls_.push_back(array->arg_id);
+      }
+      for (auto *place : irpass::analysis::get_reached_places(dest)) {
+        stored_places_in_calls_.insert(place);
+      }
+    }
+  }
+
   void visit(MatrixPtrStmt *stmt) override {
     bool accessed = true;
     if (stmt->origin->is<GlobalPtrStmt>()) {
       auto snode = stmt->origin->as<GlobalPtrStmt>()->snode;
       accessed &= (accessed_pointer_.find(snode) != accessed_pointer_.end());
+      for (auto *component : stmt->component_snodes) {
+        if (component != snode)
+          also_reached_[snode].insert(component);
+      }
     } else if (stmt->origin->is<ExternalPtrStmt>()) {
       auto arg_id = stmt->origin->as<ExternalPtrStmt>()
                         ->base_ptr->as<ArgLoadStmt>()
@@ -236,6 +441,17 @@ class UniquelyAccessedSNodeSearcher : public BasicStmtVisitor {
 
   void visit(GlobalPtrStmt *stmt) override {
     auto snode = stmt->snode;
+    if (auto *tensor_type = stmt->ret_type.ptr_removed()->cast<TensorType>();
+        tensor_type && snode->parent && also_reached_.count(snode) == 0) {
+      // The components are consecutive children of one SNode.
+      auto &siblings = snode->parent->ch;
+      int first = snode->parent->child_id(snode);
+      int end = std::min(first + tensor_type->get_num_elements(),
+                         (int)siblings.size());
+      for (int i = first + 1; i < end; i++) {
+        also_reached_[snode].insert(siblings[i].get());
+      }
+    }
     // mesh-for loop unique
     if (stmt->indices.size() == 1 &&
         stmt->indices[0]->is<MeshIndexConversionStmt>()) {
@@ -267,8 +483,7 @@ class UniquelyAccessedSNodeSearcher : public BasicStmtVisitor {
         accessed_pointer_[snode] = nullptr;  // not loop-unique
       }
     } else {
-      if (!irpass::analysis::definitely_same_address(accessed_ptr->second,
-                                                     stmt)) {
+      if (!same_cell(accessed_ptr->second, stmt)) {
         accessed_ptr->second = nullptr;  // not uniquely accessed
       }
     }
@@ -337,6 +552,7 @@ class UniquelyAccessedSNodeSearcher : public BasicStmtVisitor {
     TI_ASSERT(root->is<OffloadedStmt>());
     auto offload = root->as<OffloadedStmt>();
     UniquelyAccessedSNodeSearcher searcher;
+    searcher.callable_ = enclosing_callable(offload);
     if (offload->task_type == OffloadedTaskType::range_for ||
         offload->task_type == OffloadedTaskType::mesh_for) {
       searcher.loop_unique_stmt_searcher_.num_different_loop_indices = 1;
@@ -349,6 +565,9 @@ class UniquelyAccessedSNodeSearcher : public BasicStmtVisitor {
     }
     root->accept(&searcher.loop_unique_stmt_searcher_);
     root->accept(&searcher);
+    searcher.check_calls();
+    searcher.check_reached_places();
+    searcher.check_shared_storage(root);
 
     return std::make_tuple(searcher.accessed_pointer_,
                            searcher.accessed_arr_pointer_,
@@ -399,6 +618,10 @@ class UniquelyAccessedBitStructGatherer : public BasicStmtVisitor {
               continue;
             }
             auto *ptr2 = accessed_ptr->second;
+            if (ptr2 == nullptr) {
+              // Another member of the bit struct is not uniquely accessed.
+              continue;
+            }
             TI_ASSERT(ptr1->indices.size() == ptr2->indices.size());
             for (int id = 0; id < (int)ptr1->indices.size(); id++) {
               if (!irpass::analysis::same_value(ptr1->indices[id],

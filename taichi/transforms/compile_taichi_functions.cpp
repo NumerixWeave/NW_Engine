@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/visitors.h"
 #include "taichi/ir/statements.h"
@@ -17,13 +19,22 @@ class CompileTaichiFunctions : public BasicStmtVisitor {
 
   void visit(FuncCallStmt *stmt) override {
     auto *func = stmt->func;
+    // Functions are lowered in place and once, so a failed one cannot be
+    // compiled again: every later use reports its first error.
+    func->rethrow_compile_error();
     const auto ir_type = func->ir_stage();
     if (ir_type < target_stage_) {
-      irpass::compile_function(func->ir.get(), compile_config_, func,
-                               /*autodiff_mode=*/AutodiffMode::kNone,
-                               /*verbose=*/compile_config_.print_ir,
-                               target_stage_);
-      func->ir->accept(this);
+      try {
+        irpass::compile_function(func->ir.get(), compile_config_, func,
+                                 /*autodiff_mode=*/AutodiffMode::kNone,
+                                 /*verbose=*/compile_config_.print_ir,
+                                 target_stage_);
+        func->ir->accept(this);
+      } catch (...) {
+        // The callers fail too. Their own stage no longer leads to the callee.
+        func->set_compile_error(std::current_exception());
+        throw;
+      }
     }
   }
 

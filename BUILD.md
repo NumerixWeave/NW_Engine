@@ -7,6 +7,9 @@ LLVM development libraries and CMake configuration), a C++17 build
 environment, CMake, Ninja and Git. Use a compiler-compatible C++ standard
 library and development headers. The Clang command that emits Taichi's
 runtime bitcode requests libc++; runtime libraries alone are not sufficient.
+The build makes two bitcode files for the host and two for CUDA:
+`runtime_<arch>.bc`, and `runtime_nw_<arch>.bc` with the native bodies of
+`ti.nw`. An installation needs both; a file of another build is refused.
 The recipe below passes `-DTI_WITH_X11=OFF`, which builds without the X11
 window of `ti.GUI` and needs no X11 files. With `TI_WITH_X11=ON` (the
 default, as upstream) a Linux build needs X11 development headers and a
@@ -79,8 +82,8 @@ done
 The diversion also holds across package upgrades. Running the same loop with
 `--remove` in place of `--add` puts the headers back.
 
-The recipe produces `dist/nw_engine-0.1.0-*.whl`. Its distribution name is
-`nw-engine` and its version `0.1.0` comes from `nw_engine_version.txt`.
+The recipe produces `dist/nw_engine-0.2.0-*.whl`. Its distribution name is
+`nw-engine` and its version `0.2.0` comes from `nw_engine_version.txt`.
 The package it installs is still imported as `taichi`, and
 `taichi.__version__` still reports the upstream Taichi version `1.7.4`
 from `version.txt`. Read the fork's own version with
@@ -163,7 +166,7 @@ print(
 Run `python smoke.py` for CPU and `TI_SMOKE_ARCH=cuda python smoke.py` on a
 CUDA host. The upstream version check is off by default in this fork; set
 `TI_ENABLE_VERSION_CHECK=ON` to enable it. The first printed value is the NW
-Engine version (`0.1.0`) and the second the Taichi version (`(1, 7, 4)`); if
+Engine version from `nw_engine_version.txt` (currently `0.2.0`) and the second the Taichi version (`(1, 7, 4)`); if
 `metadata.version("nw-engine")` raises `PackageNotFoundError`, the
 environment is not using the fork wheel. Record the wheel hash, compiler
 version, source commit, platform, driver, and backend. The CUDA smoke test
@@ -224,6 +227,33 @@ cache are kept apart by target. `ti._lib.core.nw_cuda_emitted_target()`
 returns the target the process emitted code for, or `""` if it has not used
 CUDA. This switch is a diagnostic, not a supported interface.
 
+## Diagnostic: CUDA loop unrolling and SLP vectorisation
+
+The CUDA optimisation pipeline (LLVM O3) runs with loop unrolling and SLP
+vectorisation on. To measure either, set `TI_NW_CUDA_LOOP_UNROLL` or
+`TI_NW_CUDA_SLP` to `0` (off) or `1` (on) before the process first uses
+CUDA; like `TI_NW_CUDA_TARGET`, each is read once, when CUDA is initialized.
+An empty value, like an unset one, selects the default. Any other value
+raises an error naming the variable during CUDA initialization, before the
+CUDA context is retained.
+
+With unrolling off, LLVM still fully unrolls loops marked
+`#pragma clang loop unroll(full)`; the native bodies of `ti.nw` mark every
+loop either for full unrolling or to stay rolled, so their code does not
+depend on this switch. Loops of Taichi kernels that are not `ti.static`
+carry no mark, so the switch decides whether they are unrolled. On explicit
+KKS (f64), whose kernels have such loops over small local vectors and matrices, the
+per-thread local memory (`__local_depot`) in the PTX of `compute_phi_rate`,
+`compute_primary_terms`, `advance_phi` and `compute_c` was 2976, 216, 304
+and 0 bytes with unrolling off, and 0, 0, 280 and 0 bytes with it on, equal
+to stock Taichi 1.7.4's. SLP on or off made no difference to the step time
+of that case.
+
+Kernels in the offline cache and their cached PTX are kept apart by both
+settings. `ti._lib.core.nw_cuda_pipeline()` returns the settings the process
+used, such as `"unroll=1,slp=1"`, or `""` if it has not used CUDA. These
+switches are diagnostics, not a supported interface.
+
 ## Diagnostic: store-forwarding audit
 
 `cfg_optimization` replaces a load with a value stored earlier when every
@@ -281,3 +311,78 @@ the same path are in the scoped profiler
 thread: kernel tasks are compiled on the compile threads, so their scopes
 are in those threads' trees. This switch is a diagnostic, not a supported
 interface.
+
+## Verify an environment
+
+Use the Python interpreter from the environment you want to check. The wrapper
+runs in isolated mode and reconstructs the package search order from
+`PYTHONPATH`, the enabled user site and the interpreter paths. Locate the
+wrapper and read the definition without importing Taichi using metadata.
+
+```sh
+check=$(python3 -c 'from importlib.metadata import distribution; print(distribution("nw-engine").locate_file("taichi/nw/env_check.sh"))')
+cat "$(dirname "$check")/env_definition.json"
+PYTHON=python3 sh "$check" --json --strict
+PYTHON=python3 sh "$check" --arch cuda --require cudss,mgpu --import --json --strict
+```
+
+Every run probes all defined features. Only features selected by `--require`
+(alias `--feature`) can fail the run. `nccl` selects `mgpu` unless a definition
+provides its own `nccl`. CUDA requires the driver. Select `cuda_sparse` to
+require cuSPARSE, cuSOLVER and cuBLAS. GPU enumeration needs `--arch cuda`.
+A failed driver initialization gives an empty GPU list. `--import` checks the
+core commit and reads LLVM and capabilities. Running with `-m taichi.nw.env_check`
+imports Taichi before verification.
+
+Repeat `--also FILE` for trusted consumer definitions. Each needs `schema` 1
+and a `consumer` with `name` and `version`. Optional `requires_engine` maps
+`version` and/or `capabilities_version` to version comparisons. Optional
+`packages` lists objects with `name` and optional `specifier`. For example,
+
+```json
+{
+  "schema": 1,
+  "consumer": {"name": "kit", "version": "1"},
+  "requires_engine": {"capabilities_version": ">=49"},
+  "packages": [{"name": "mpi4py"}],
+  "features": {
+    "transport": {
+      "arch": "cuda",
+      "driver_min": "12.0",
+      "env": ["KIT_NCCL"],
+      "libraries": [
+        {"name": "nccl", "linux": ["libnccl.so.2"], "override_env": "KIT_NCCL",
+         "version": ">=2", "version_from": "ncclGetVersion"}
+      ]
+    }
+  }
+}
+```
+
+Optional `features` maps names to nonempty `libraries` lists and optional
+`arch`, `driver_min`, `env` (variable names), `pip_hint` and `note`. Repeated
+feature definitions must agree. Each library needs a name and ordered
+`linux` or `windows` candidates. A set `override_env` variable replaces the
+list, even when empty. Use `relative_to` for Python roots with `nvidia/` paths.
+Use comma-separated comparisons for `version` or a single floor for
+`min_version`. Both require a `version_from` probe. Allowed probes are
+`cuDriverGetVersion`, `ncclGetVersion`, `nvrtcVersion`, `cudssGetProperty`,
+`cusparseGetProperty`, `cusolverGetProperty` and `cublasGetProperty`.
+Library presence alone cannot establish MPI or cuFFT build support.
+
+`--json` emits one object with `ok` and `error` (null on successful exit).
+Invalid input can return just these fields. Schema 1 reports include
+
+- `identity` with distribution, versions, commits, location, wheel tags and
+  RECORD and core SHA-256 hashes. Editable installs report unverified identity.
+  Only `--wheel FILE` supplies `wheel_sha256`.
+- `host` with Python, platform, glibc, driver and CUDA runtime versions and
+  `gpus` (index, name and memory in MB). Unknown values are null.
+- `definitions` with path and SHA-256, and `checks` with kind, name, wanted,
+  found and status.
+- `features` with found or missing status, library names, paths and versions,
+  plus `env` and `pip_hint` when defined.
+
+Exit 0 allows warnings. Exit 1 indicates an absent engine, a missing required
+feature or a failed check under `--strict`. Exit 2 indicates invalid arguments
+or input files. Exit 3 indicates a mixed installation.

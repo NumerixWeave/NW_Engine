@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import functools
 import os
 import sys
@@ -31,3 +32,13 @@ def _shell_pop_print(old_call):
         return ret
 
     return new_call
+
+
+def _pop_print_after_launch():
+    """What ``_shell_pop_print`` does after a call, for a launch that does not go through it.
+
+    The buffer is shared by all kernels, so a launch of a kernel without a
+    print also shows what earlier kernels have printed.
+    """
+    if pybuf_enabled:
+        print(_ti_core.pop_python_print_buffer(), end="")

@@ -9,6 +9,7 @@ bodies is therefore never loaded from the cache.
 """
 
 import hashlib
+import inspect
 import os
 import pathlib
 import re
@@ -21,6 +22,7 @@ import pytest
 
 import taichi as ti
 from taichi._lib import core as _ti_core
+from taichi.lang import kernel_impl
 from taichi.nw import _compensated, _native
 from taichi.nw import tensors as tt
 from tests import test_utils
@@ -42,7 +44,12 @@ def test_native_identity_names_abi_body_hash_and_commit():
     assert match.group(3) == _ti_core.get_commit_hash()
     if not BODY_SOURCE.exists():
         pytest.skip("native body source not found next to the tests")
-    assert match.group(2) == hashlib.sha256(BODY_SOURCE.read_bytes()).hexdigest()
+    # The header, the bitcode unit, then the generated bodies in the order of their names: the SHA-256 of
+    # their SHA-256 digests written one after the other.
+    sources = [BODY_SOURCE, BODY_SOURCE.with_name("runtime_nw.cpp")]
+    sources += sorted(BODY_SOURCE.with_name("nw_generated").glob("*.h"), key=lambda path: path.name)
+    digests = "".join(hashlib.sha256(path.read_bytes()).hexdigest() for path in sources)
+    assert match.group(2) == hashlib.sha256(digests.encode()).hexdigest()
 
 
 def _transform_kernel(dtype, representation, fill=True):
@@ -127,6 +134,71 @@ def test_variants_have_distinct_keys(tmp_path, arch):
     finally:
         ti.reset()
     assert counts == [1, 2, 3, 4]
+
+
+def _inverse_kernel(positive, fill):
+    """A kernel with one native inverse3_det, its inputs built from an unfilled field so that
+    it is the only kernel compiled: minus the identity at point 0, the zero matrix at point 1."""
+    A = ti.Matrix.field(3, 3, ti.f64, shape=2)
+    inv = ti.Matrix.field(3, 3, ti.f64, shape=2)
+    status = ti.field(ti.i32, shape=2)
+
+    @ti.kernel
+    def run():
+        for i in A:
+            M = A[i] - ti.Matrix.identity(ti.f64, 3) * ti.cast(1 - i, ti.f64)
+            B, d, s = tt.inverse3_det(M, require_positive=positive, on_failure=fill, native=True)
+            inv[i] = B
+            status[i] = s
+
+    return run, inv, status
+
+
+_INVERSE_FLAGS = [(False, "zero"), (True, "zero"), (False, "nan"), (True, "nan")]
+
+
+@pytest.mark.parametrize("flags", _INVERSE_FLAGS)
+@pytest.mark.parametrize("arch", NATIVE_ARCHS)
+def test_inverse_flags_each_miss_once_and_are_loaded_again(tmp_path, arch, flags):
+    """Each value of the two flags of the native inverse3_det alone, in a cache that holds the
+    three other values: its kernel is compiled once, adds one file, and is then loaded with
+    the behaviour of its own flags."""
+    if arch not in test_utils.expected_archs():
+        pytest.skip("backend not available")
+    cache = str(tmp_path / "cache")
+
+    def compile_and_run(positive, fill):
+        ti.init(arch=arch, offline_cache=True, offline_cache_file_path=cache, default_fp=ti.f64)
+        run, inv, status = _inverse_kernel(positive, fill)
+        run()
+        inverse, code = inv.to_numpy(), status.to_numpy()
+        ti.reset()
+        # Minus the identity is rejected only when a positive determinant is required.
+        assert code.tolist() == [19 if positive else 0, 19], (positive, fill)
+        if not positive:
+            np.testing.assert_array_equal(inverse[0], -np.eye(3))
+        rejected = inverse[1:] if not positive else inverse
+        assert np.all(np.isnan(rejected)) if fill == "nan" else not rejected.any(), (positive, fill)
+        return set(_cache_files(cache))
+
+    try:
+        others = [other for other in _INVERSE_FLAGS if other != flags]
+        # The first process also caches the kernels that read the fields back; they are the
+        # same for every value, so each later value adds the one file of its own kernel.
+        files = compile_and_run(*others[0])
+        assert files
+        for other in others[1:]:
+            after = compile_and_run(*other)
+            assert len(after - files) == 1 and files <= after, other
+            files = after
+        # A miss: no kernel of the three other values is taken for this one.
+        after = compile_and_run(*flags)
+        assert len(after - files) == 1 and files <= after
+        # A hit, for this value and for the others.
+        for again in [flags] + others:
+            assert compile_and_run(*again) == after, again
+    finally:
+        ti.reset()
 
 
 def _transform_add_kernel(dtype):
@@ -324,3 +396,176 @@ def test_solver_kernel_is_loaded_after_process_restart(tmp_path, arch_name, op):
     run_once()
     assert sorted(cache.rglob("*.tic")) == files
     assert all(path.stat().st_mtime_ns == _OLD_MTIME_NS for path in files)
+
+
+# Builders of kernels and functions with equal bodies. The body of each is on
+# the third line after the builder's own; see _body_line.
+def _build_store_first(x, column):
+    @ti.kernel
+    def store_first():
+        x[3, column] = 1
+
+    return store_first
+
+
+def _build_store_second(x, column):
+    @ti.kernel
+    def store_second():
+        x[3, column] = 1
+
+    return store_second
+
+
+def _build_func_first(x, column):
+    @ti.func
+    def store():
+        x[3, column] = 1
+
+    return store
+
+
+def _build_func_second(x, column):
+    @ti.func
+    def store():
+        x[3, column] = 1
+
+    return store
+
+
+def _build_real_func_first(x, column):
+    @ti.real_func
+    def store(value: ti.i32) -> ti.i32:
+        x[3, column] = value + value
+        return value
+
+    return store
+
+
+def _build_real_func_second(x, column):
+    @ti.real_func
+    def store(value: ti.i32) -> ti.i32:
+        x[3, column] = value + value
+        return value
+
+    return store
+
+
+def _build_caller(function):
+    @ti.kernel
+    def call():
+        function()
+
+    return call
+
+
+def _build_real_func_caller(function):
+    @ti.kernel
+    def call():
+        function(1)
+
+    return call
+
+
+def _caller_of(build_function, build_caller=_build_caller):
+    return lambda x, column: build_caller(build_function(x, column))
+
+
+def _body_line(build):
+    return inspect.getsourcelines(build)[1] + 3
+
+
+_STORE_SHAPE = (8, 16)
+
+
+def _init_store(arch, cache, build, column, monkeypatch, **options):
+    """Start a program on `cache` and build one kernel that writes x[3, column]. The process-wide
+    kernel counter, a part of every kernel's name, starts at zero again, so kernels whose
+    functions have one name also have one kernel name."""
+    ti.init(arch=arch, offline_cache=True, offline_cache_file_path=cache, gdb_trigger=False, **options)
+    x = ti.field(ti.i32, shape=_STORE_SHAPE)
+    monkeypatch.setattr(kernel_impl.Kernel, "counter", 0)
+    return build(x, column)
+
+
+@pytest.mark.parametrize("arch", NATIVE_ARCHS)
+def test_debug_kernels_with_equal_bodies_report_their_own_name_and_line(tmp_path, arch, monkeypatch):
+    if arch not in test_utils.expected_archs():
+        pytest.skip("backend not available")
+    cache = str(tmp_path / "cache")
+    entries = []
+    try:
+        # The first kernel again at the end: its own entry is found and none is added.
+        for build, name in [
+            (_build_store_first, "store_first"),
+            (_build_store_second, "store_second"),
+            (_build_store_first, "store_first"),
+        ]:
+            run = _init_store(arch, cache, build, _STORE_SHAPE[1], monkeypatch, debug=True)
+            with pytest.raises(RuntimeError) as error:
+                run()
+            message = str(error.value)
+            assert f"(kernel={name}_c" in message
+            assert f"line {_body_line(build)}, in {name}:" in message
+            ti.reset()
+            entries.append(_cache_files(cache))
+    finally:
+        ti.reset()
+    assert [len(files) for files in entries] == [1, 2, 2]
+    assert entries[2] == entries[1]
+
+
+@pytest.mark.parametrize("arch", NATIVE_ARCHS)
+def test_debug_kernels_report_the_line_in_the_inlined_function(tmp_path, arch, monkeypatch):
+    """One kernel, name and line included, over two inlined functions of one name with equal
+    bodies: only the traces inside the functions differ."""
+    if arch not in test_utils.expected_archs():
+        pytest.skip("backend not available")
+    cache = str(tmp_path / "cache")
+    kernels = []
+    try:
+        for build in (_build_func_first, _build_func_second):
+            run = _init_store(arch, cache, _caller_of(build), _STORE_SHAPE[1], monkeypatch, debug=True)
+            with pytest.raises(RuntimeError) as error:
+                run()
+            message = str(error.value)
+            assert f"line {_body_line(build)}, in store:" in message
+            kernels.append(re.search(r"\(kernel=(\w+)\)", message).group(1))
+            ti.reset()
+    finally:
+        ti.reset()
+    assert kernels[0] == kernels[1]
+
+
+@pytest.mark.parametrize(
+    "options, entries",
+    [({}, 1), ({"debug": True}, 2), ({"check_out_of_bound": True}, 2)],
+    ids=["release", "debug", "check_out_of_bound"],
+)
+@pytest.mark.parametrize(
+    "builds",
+    [
+        (_build_store_first, _build_store_second),
+        (_caller_of(_build_func_first), _caller_of(_build_func_second)),
+        (
+            _caller_of(_build_real_func_first, _build_real_func_caller),
+            _caller_of(_build_real_func_second, _build_real_func_caller),
+        ),
+    ],
+    ids=["kernel", "inlined", "real_func"],
+)
+@pytest.mark.parametrize("arch", NATIVE_ARCHS)
+def test_name_and_line_are_in_the_key_only_with_checks(tmp_path, arch, builds, options, entries, monkeypatch):
+    """Without the run-time checks, two kernels that differ only in names and lines share one
+    cache entry; with them each has its own. The same kernels again add none."""
+    if arch not in test_utils.expected_archs():
+        pytest.skip("backend not available")
+    cache = str(tmp_path / "cache")
+    counts = []
+    try:
+        for build in builds + builds:
+            _init_store(arch, cache, build, 0, monkeypatch, **options)()
+            ti.reset()
+            counts.append(len(_cache_files(cache)))
+    finally:
+        ti.reset()
+    assert counts == [1, entries, entries, entries]

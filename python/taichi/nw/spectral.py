@@ -34,7 +34,9 @@ Derivatives of spectral functions (Daleckii-Krein). With roots ``a_i``,
 projectors ``P_i = v_i v_i^T`` and a scalar function ``f``, the derivative of
 ``F(A) = sum_i f(a_i) P_i`` in a symmetric direction ``H`` is
 ``DF(A)[H] = sum_{i,j} g_ij P_i H P_j``, with the divided difference
-``g_ij = (f(a_i) - f(a_j)) / (a_i - a_j)`` for ``i != j`` and ``g_ii = f'(a_i)``:
+``g_ij = (f(a_i) - f(a_j)) / (a_i - a_j)`` for ``i != j`` and ``g_ii = f'(a_i)``.
+The gaps are not scaled: one above ``2**126`` (about 8.5e37) in f32 can give a zero
+``g_ij`` where the backend flushes subnormals. The operations:
 
 * ``eig3_divided_differences(r, f0, f1, f2, d0, d1, d2)``: the symmetric 3x3
   ``g`` from values and derivatives at the roots, the building block;
@@ -96,15 +98,16 @@ Further operations (formulas, domains and thresholds in their documentation):
   (Rodrigues, with series near zero).
 * ``sym_expm(A, *, method="closed_form_tight")``: ``sym_exp(sym_eig3(A))``
   with the status dropped.
-* ``polar3(F, *, method="newton")`` returns ``(R, U, status)``, ``F = R U``:
-  ``"newton"`` for ``det F > 0`` by a fixed number of scaled Newton steps on
-  ``F``, with ``STATUS_OUTSIDE_DOMAIN`` (3) otherwise; ``"qdwh"`` for every
+* ``polar3(F, *, method="jacobi")`` returns ``(R, U, status)``, ``F = R U``:
+  one-sided Jacobi by default or scaled Newton (``"newton"``). Both require
+  positive orientation and a scaled minimum stretch above machine epsilon.
+  Use ``"qdwh"`` for every
   finite ``F`` (singular and ``det F < 0`` included) by a fixed number of
   dynamically weighted Halley steps;
   ``polar3_rotation_jvp(R, U, H)`` the derivative of ``R`` in a direction.
-* ``svd3(F, *, method="newton")`` returns ``(U, s, V, status)``,
-  ``F = U diag(s) V^T``, from the polar factors of ``method``, and also at
-  rank loss.
+* ``svd3(F, *, method="jacobi")`` returns ``(U, s, V, status)``,
+  ``F = U diag(s) V^T``, by one-sided Jacobi sweeps or from polar factors
+  (``"newton"``, ``"qdwh"``), including at rank loss.
 
 ``polar3`` and ``svd3`` return zeros with every status other than
 ``STATUS_OK``, like ``SymEig3``.
@@ -117,7 +120,7 @@ non-symmetric ``A`` is unspecified (the closed form takes its scale from all
 nine entries and reads the diagonal and upper triangle; Jacobi reads the
 diagonal and upper triangle). Every constant is formed in the dtype of
 ``A``. ``method`` is a Python string, fixed when the kernel is compiled;
-the default is ``"closed_form_tight"``. The four methods:
+the default for symmetric eigenproblems is ``"closed_form_tight"``. The four methods:
 
 * ``"closed_form_tight"`` (default): the closed form with its isotropy guard
   at rounding level. It meets the tight bounds (those of Jacobi) on every
@@ -157,7 +160,9 @@ the last sweep exceeds the tolerance);
 infinite or NaN). With a status other than 0, ``evals`` and ``evecs`` are
 all zero, so a caller checks ``status`` (or ``r.ok``) before use. The
 outputs themselves are not checked: an eigenvalue beyond the range of the
-dtype comes back infinite with status 0.
+dtype comes back infinite with status 0. Codes 0 and 2 mean the same in every
+``ti.nw`` module; 1 and ``STATUS_OUTSIDE_DOMAIN`` 3 are local to this module
+(``taichi.nw._status`` lists every code).
 
 ``"closed_form"``: a port of Eberly's robust closed form ("A Robust
 Eigensolver for 3x3 Symmetric Matrices") as an existing f64 constitutive
@@ -165,7 +170,11 @@ library implements it, made generic in dtype. Steps:
 
 1. ``amax`` is the largest absolute value of the nine entries. If it is not
    positive the result is zero eigenvalues and the identity. Otherwise
-   ``As = A * (1 / amax)``.
+   ``As = A * (1 / amax)``. Above ``2**125`` in f32 or ``2**1021`` in f64,
+   multiply both A and amax by one eighth before taking the reciprocal.
+   With ``fast_math`` the compiler can undo that in the inline form: entries
+   above ``2**126`` (``2**1022`` in f64) can then give zeros where subnormals
+   are flushed. The native form and the other methods do not have this limit.
 2. ``q`` is the mean of the diagonal of ``As``, ``B = As - q I`` and ``p`` the
    root mean square of ``B`` (``p**2 = |B|_F**2 / 6``).
 3. Isotropy guard: if ``p <= CLOSED_FORM_ISOTROPY_RTOL[dtype]`` (``1e-12``
@@ -351,15 +360,19 @@ from taichi.lang.expr import Expr as _Expr
 from taichi.lang.kernel_impl import func as _func
 from taichi.lang.matrix import make_matrix as _make_matrix
 from taichi.lang.util import taichi_scope as _taichi_scope
+from taichi.nw import _native
 from taichi.nw import solvers as _solvers
+from taichi.nw import tensors as _tensors
+from taichi.nw._status import STATUS_NONFINITE, STATUS_OK
+from taichi.nw.tensors import _safe_ratio
 from taichi.types import primitive_types as _primitive_types
 from taichi.types.annotations import template as _template
 
-STATUS_OK = 0
+# Module-local codes released in 0.1.0; 1 and 3 mean something else in
+# ti.nw.solvers (see taichi.nw._status).
 STATUS_NOT_CONVERGED = 1
-STATUS_NONFINITE = 2
 # Finite input outside the domain of the operation (polar3 with method
-# "newton": det F <= 0 or a root of F^T F at or below eps**2 times the squared
+# "newton" or "jacobi": det F <= 0 or a root of F^T F at or below eps**2 times the squared
 # scale).
 STATUS_OUTSIDE_DOMAIN = 3
 
@@ -385,8 +398,10 @@ _QDWH_CHOLESKY_MAX_WEIGHT = 100.0
 # normalised (see _qdwh_complete).
 _QDWH_COMPLETE_BELOW = 0.25
 
-_POLAR_METHODS = ("newton", "qdwh")
-_DEFAULT_POLAR_METHOD = "newton"
+_POLAR_METHODS = ("newton", "qdwh", "jacobi")
+_SVD_METHODS = _POLAR_METHODS
+_DEFAULT_POLAR_METHOD = "jacobi"
+_DEFAULT_SVD_METHOD = "jacobi"
 
 # Sweeps of sym_eigvals3_scaled_jacobi: fixed, part of its contract.
 _SCALED_JACOBI_SWEEPS = 8
@@ -510,12 +525,18 @@ def _operand(name, A, role="A"):
     return _impl.expr_init(expr), dtype, key
 
 
-def _method_body(name, method):
+def _method(name, method):
     if not isinstance(method, str) or method not in _METHODS:
         raise _TaichiSyntaxError(
             f"ti.nw.spectral.{name}: method must be 'closed_form_tight', 'closed_form', 'jacobi' or 'hybrid',"
             f" got {method!r}"
         )
+    # The literal of the table, so that a str subclass cannot change the name of an operation.
+    return _METHODS[_METHODS.index(method)]
+
+
+def _method_body(name, method):
+    _method(name, method)
     return {
         "closed_form": _closed_form,
         "jacobi": _jacobi,
@@ -526,8 +547,9 @@ def _method_body(name, method):
 
 def _polar_method(name, method):
     if not isinstance(method, str) or method not in _POLAR_METHODS:
-        raise _TaichiSyntaxError(f"ti.nw.spectral.{name}: method must be 'newton' or 'qdwh', got {method!r}")
-    return method
+        raise _TaichiSyntaxError(f"ti.nw.spectral.{name}: method must be 'newton', 'qdwh' or 'jacobi', got {method!r}")
+    # The literal of the table, so that a str subclass cannot change the name of an operation.
+    return _POLAR_METHODS[_POLAR_METHODS.index(method)]
 
 
 def _local(value):
@@ -626,7 +648,7 @@ def _scaled(A, dt, key):
     amax = _local(amax)
     tiny = amax < _Expr(_MIN_NORMAL[key], dtype=dt)
     scale = _local(_sel(tiny, _Expr(1.0, dtype=dt), amax))
-    return {ij: _local(value / scale) for ij, value in a.items()}, scale, tiny
+    return {ij: _local(_safe_ratio(value, scale, dt)) for ij, value in a.items()}, scale, tiny
 
 
 @_func
@@ -771,7 +793,7 @@ def _cf_sym_eig3(A):
     vals = _vec3(dt, zero, zero, zero)
     vecs = _identity3(dt)
     if amax > zero:
-        As = A * (one / amax)
+        As = _safe_ratio(A, amax, dt, True)
         a00 = As[0, 0]
         a11 = As[1, 1]
         a22 = As[2, 2]
@@ -819,7 +841,7 @@ def _cf_tight_sym_eig3(A):
     vals = _vec3(dt, zero, zero, zero)
     vecs = _identity3(dt)
     if amax > zero:
-        As = A * (one / amax)
+        As = _safe_ratio(A, amax, dt, True)
         a00 = As[0, 0]
         a11 = As[1, 1]
         a22 = As[2, 2]
@@ -857,15 +879,12 @@ def _closed_form_tight(A, dt, key, vectors):
     return values, vectors_out, status
 
 
-def _rotate(a, v, p, q, dt, key):
-    """One Jacobi rotation of the pair (p, q), applied in place to ``a`` and ``v``."""
-
+def _jacobi_angle(app, aqq, apq, dt, key):
     def c(value):
         return _Expr(value, dtype=dt)
 
-    apq = a[(p, q)]
     rotate = _ops.abs(apq) >= c(_MIN_NORMAL[key])
-    theta = _local((a[(q, q)] - a[(p, p)]) / (c(2.0) * _sel(rotate, apq, c(1.0))))
+    theta = _local((aqq - app) / (c(2.0) * _sel(rotate, apq, c(1.0))))
     big = _ops.abs(theta) > c(_THETA_BIG[key])
     tb = _local(_sel(big, c(1.0), theta))
     t_small = c(1.0) / (_ops.abs(tb) + _ops.sqrt(tb * tb + c(1.0)))
@@ -874,6 +893,14 @@ def _rotate(a, v, p, q, dt, key):
     t = _local(_sel(rotate, _sel(big, t_big, t_small), c(0.0)))
     cs = _local(c(1.0) / _ops.sqrt(t * t + c(1.0)))
     sn = _local(t * cs)
+    return t, cs, sn
+
+
+def _rotate(a, v, p, q, dt, key):
+    """One Jacobi rotation of the pair (p, q), applied in place to ``a`` and ``v``."""
+
+    apq = a[(p, q)]
+    t, cs, sn = _jacobi_angle(a[(p, p)], a[(q, q)], apq, dt, key)
     t_apq = _local(t * apq)
     r = 3 - p - q
     rp, rq = (min(r, p), max(r, p)), (min(r, q), max(r, q))
@@ -882,7 +909,7 @@ def _rotate(a, v, p, q, dt, key):
     new_qq = _local(a[(q, q)] + t_apq)
     new_rp = _local(cs * arp - sn * arq)
     new_rq = _local(sn * arp + cs * arq)
-    a[(p, p)], a[(q, q)], a[(p, q)], a[rp], a[rq] = new_pp, new_qq, c(0.0), new_rp, new_rq
+    a[(p, p)], a[(q, q)], a[(p, q)], a[rp], a[rq] = new_pp, new_qq, _Expr(0.0, dtype=dt), new_rp, new_rq
     if v is not None:
         for i in range(3):
             vip, viq = v[i][p], v[i][q]
@@ -1014,8 +1041,27 @@ def _assemble(dt, status, special, special_value, evals, cols, scale):
     return values, vectors, status
 
 
+def _decomposed(name, operation, A, method, native):
+    """``(A as a local, dtype, key, native results or None, inline body or None)`` of an eigenvalue function.
+
+    With ``native=False`` the checks and their order are those of the inline
+    form. Otherwise the native statement ``<operation>_<method>`` is inserted
+    where ``native`` asks for it, and the inline form is checked and taken
+    where it does not.
+    """
+    method = _method(name, method)
+    body = _method_body(name, method) if native is False else None
+    A, dt, key = _operand(name, A)
+    out = None
+    if native is not False:
+        out = _generated_as(name, f"{operation}_{method}", dt, native, (A,))
+        if out is None:
+            body = _method_body(name, method)
+    return A, dt, key, out, body
+
+
 @_taichi_scope
-def sym_eig3(A, *, method=_DEFAULT_METHOD):
+def sym_eig3(A, *, method=_DEFAULT_METHOD, native=False):
     """Eigenvalues and eigenvectors of a symmetric 3x3 f32 or f64 matrix, as a ``SymEig3``.
 
     ``A`` must be symmetric (the result for a non-symmetric matrix is
@@ -1037,14 +1083,15 @@ def sym_eig3(A, *, method=_DEFAULT_METHOD):
     dtypes raise ``TaichiTypeError`` and an unknown method
     ``TaichiSyntaxError`` when the kernel is compiled.
     """
-    body = _method_body("sym_eig3", method)
-    A, dt, key = _operand("sym_eig3", A)
+    A, dt, key, out, body = _decomposed("sym_eig3", "sym_eig3", A, method, native)
+    if out is not None:
+        return SymEig3.from_tuple((out[0], out[1], out[2]), dt)
     evals, evecs, status = body(A, dt, key, True)
     return SymEig3.from_tuple((_local(evals), _local(evecs), status), dt)
 
 
 @_taichi_scope
-def sym_eigvals3(A, *, method=_DEFAULT_METHOD):
+def sym_eigvals3(A, *, method=_DEFAULT_METHOD, native=False):
     """``(evals, status)`` of ``sym_eig3(A, method=method)``, without the eigenvectors.
 
     Same arguments, default, arithmetic and status codes as :func:`sym_eig3`;
@@ -1053,8 +1100,9 @@ def sym_eigvals3(A, *, method=_DEFAULT_METHOD):
     of the hybrid, the vectors are still computed and then dropped, since two of
     the roots come from the plane orthogonal to the vector of the third.
     """
-    body = _method_body("sym_eigvals3", method)
-    A, dt, key = _operand("sym_eigvals3", A)
+    A, dt, key, out, body = _decomposed("sym_eigvals3", "sym_eigvals3", A, method, native)
+    if out is not None:
+        return out[0], out[1]
     evals, _, status = body(A, dt, key, False)
     return _local(evals), status
 
@@ -1079,7 +1127,7 @@ def eig3_reconstruct(r):
 
 
 @_taichi_scope
-def principal_values(A, *, method=_DEFAULT_METHOD):
+def principal_values(A, *, method=_DEFAULT_METHOD, native=False):
     """Ascending eigenvalues of a symmetric 3x3 f32 or f64 matrix, a 3-vector (principal values).
 
     The eigenvalues of :func:`sym_eigvals3` with the same ``method`` (default
@@ -1090,8 +1138,9 @@ def principal_values(A, *, method=_DEFAULT_METHOD):
     ``sym_eigvals3``. Repeated roots keep their multiplicity. Errors as for
     ``sym_eig3``.
     """
-    body = _method_body("principal_values", method)
-    A, dt, key = _operand("principal_values", A)
+    A, dt, key, out, body = _decomposed("principal_values", "sym_eigvals3", A, method, native)
+    if out is not None:
+        return out[0]
     evals, _, _ = body(A, dt, key, False)
     return _local(evals)
 
@@ -1136,6 +1185,96 @@ def _scalar(name, role, value, dt, floor=False, nonnegative=False):
     return _local(expr)
 
 
+_NATIVE_NOTE = """
+
+    ``native=True`` inserts one native statement with the same arithmetic in
+    the same order instead of the straight-line code, on the x64, arm64 and
+    CUDA backends only and not in differentiated kernels; ``native="auto"``
+    takes the form the route table names for the backend. Without
+    ``fast_math`` the two forms return the same bits; in f32 on CUDA, as with
+    ``fast_math``, they agree to rounding, and where roots are close the
+    vectors may be another basis."""
+
+
+def _with_native_note(function):
+    if function.__doc__ is not None:
+        function.__doc__ = function.__doc__.rstrip() + _NATIVE_NOTE
+    return function
+
+
+def _with_native_note_of_newton(function):
+    if function.__doc__ is not None:
+        function.__doc__ = (
+            function.__doc__.rstrip()
+            + _NATIVE_NOTE
+            + """ The
+    native statement exists for the default ``method="jacobi"`` and
+    for ``method="newton"``. With ``"qdwh"``, ``native=True`` raises
+    ``TaichiSyntaxError`` and ``"auto"`` is the inline form. It evaluates
+    every ``select`` of the method on both sides, and under ``fast_math`` the
+    statuses of the two forms can differ where a tested value is within
+    rounding of its test (a singular matrix)."""
+        )
+    return function
+
+
+def _with_native_note_of_a_maximum(function):
+    """The note, for a function that takes the larger of an eigenvalue and zero."""
+    if function.__doc__ is not None:
+        function.__doc__ = (
+            function.__doc__.rstrip()
+            + _NATIVE_NOTE
+            + " An eigenvalue\n    that is a negative zero is the exception: the larger of two zeros of\n"
+            "    opposite sign has either sign, so entries that are zero in both forms\n    may differ in sign."
+        )
+    return function
+
+
+# The eigenvalue functions are defined above the note.
+for _function in (sym_eig3, sym_eigvals3, principal_values):
+    if _function.__doc__ is not None:
+        _function.__doc__ = _function.__doc__.rstrip() + _NATIVE_NOTE
+del _function
+
+
+def _generated_as(public, name, dt, native, operands):
+    # The results of the generated native body ``name`` of the function ``public`` where
+    # ``native`` asks for it, else None.
+    public = "ti.nw.spectral." + public
+    if not _native.use_native(name, dt, native, public):
+        return None
+    return _native.insert(name, operands, public)
+
+
+def _generated_polar(public, method, dt, native, operands):
+    if method == "jacobi":
+        return _generated_as(public, f"{public}_jacobi", dt, native, operands)
+    # The Newton method has a generated native body. The dynamically weighted Halley iteration
+    # has none: it takes a different number of steps in f32 and f64 and chooses the form of
+    # each step at run time, so ``native=True`` is refused there and ``"auto"`` stays inline.
+    if method != "newton":
+        if native is True:
+            choices = "'newton' or 'jacobi'"
+            raise _TaichiSyntaxError(
+                f"ti.nw.spectral.{public}: native=True is available for method={choices} only, got {method!r}"
+            )
+        if isinstance(native, str) and native == "auto":
+            return None
+        _native.use_native(f"{public}_newton", dt, native, "ti.nw.spectral." + public)
+        return None
+    return _generated_as(public, f"{public}_newton", dt, native, operands)
+
+
+def _generated(name, dt, native, operands):
+    return _generated_as(name, name, dt, native, operands)
+
+
+def _generated_of(name, r, dt, native, *scalars):
+    # The one result of the generated body of a function of a decomposition and scalars.
+    out = _generated(name, dt, native, (r.evals, r.evecs, r.status, *scalars))
+    return None if out is None else out[0]
+
+
 def _apply(r, dt, fs):
     """``sum_k fs[k] v_k v_k^T`` (exactly symmetric), all zero unless ``r.status`` is ``STATUS_OK``."""
     V = r.evecs
@@ -1176,7 +1315,8 @@ def eig3_apply(r, f0, f1, f2):
 
 
 @_taichi_scope
-def spd_log(r, floor):
+@_with_native_note
+def spd_log(r, floor, *, native=False):
     """Matrix logarithm ``sum_k log(max(evals[k], floor)) v_k v_k^T`` of a ``SymEig3`` ``r``, a symmetric 3x3 matrix.
 
     Domain: symmetric positive definite ``A`` with roots above ``floor``. An
@@ -1193,11 +1333,15 @@ def spd_log(r, floor):
     """
     dt = _decomposition("spd_log", r)
     fl = _scalar("spd_log", "floor", floor, dt, floor=True)
+    out = _generated_of("spd_log", r, dt, native, fl)
+    if out is not None:
+        return out
     return _apply(r, dt, [_ops.log(_ops.max(e, fl)) for e in _evals(r)])
 
 
 @_taichi_scope
-def sym_exp(r):
+@_with_native_note
+def sym_exp(r, *, native=False):
     """Matrix exponential ``sum_k exp(evals[k]) v_k v_k^T`` of a ``SymEig3`` ``r``, a symmetric 3x3 matrix.
 
     Domain: every symmetric ``A``. Overflow follows the dtype: an eigenvalue
@@ -1209,6 +1353,9 @@ def sym_exp(r):
     rounding. Needs ``r.status == STATUS_OK``; otherwise the result is zero.
     """
     dt = _decomposition("sym_exp", r)
+    out = _generated_of("sym_exp", r, dt, native)
+    if out is not None:
+        return out
     return _apply(r, dt, [_ops.exp(e) for e in _evals(r)])
 
 
@@ -1231,7 +1378,8 @@ def sym_sqrt(r):
 
 
 @_taichi_scope
-def sym_invsqrt(r, floor):
+@_with_native_note
+def sym_invsqrt(r, floor, *, native=False):
     """Inverse square root ``sum_k (1 / sqrt(max(evals[k], floor))) v_k v_k^T`` of a ``SymEig3`` ``r``.
 
     A symmetric 3x3 matrix. Domain: symmetric positive definite ``A`` with
@@ -1247,6 +1395,9 @@ def sym_invsqrt(r, floor):
     """
     dt = _decomposition("sym_invsqrt", r)
     fl = _scalar("sym_invsqrt", "floor", floor, dt, floor=True)
+    out = _generated_of("sym_invsqrt", r, dt, native, fl)
+    if out is not None:
+        return out
     one = _c(dt, 1.0)
     return _apply(r, dt, [one / _ops.sqrt(_ops.max(e, fl)) for e in _evals(r)])
 
@@ -1286,7 +1437,8 @@ def spectral_energies(r, lam, mu):
 
 
 @_taichi_scope
-def positive_part(r):
+@_with_native_note_of_a_maximum
+def positive_part(r, *, native=False):
     """Positive part ``sum_k max(evals[k], 0) v_k v_k^T`` of a ``SymEig3`` ``r``, a symmetric 3x3 matrix.
 
     Domain: every symmetric ``A``. Independent of the vector signs and of the
@@ -1295,6 +1447,9 @@ def positive_part(r):
     ``r.status == STATUS_OK``; otherwise the result is zero.
     """
     dt = _decomposition("positive_part", r)
+    out = _generated_of("positive_part", r, dt, native)
+    if out is not None:
+        return out
     zero = _c(dt, 0.0)
     return _apply(r, dt, [_ops.max(e, zero) for e in _evals(r)])
 
@@ -1317,7 +1472,9 @@ def _divided_differences(dt, x, fs, ds, near_value, rtol, unit_scale=False):
     or ``near_value(i, j, mid)`` with ``mid`` the midpoint of the pair when
     ``|x[i] - x[j]| <= rtol[dtype] * scale``, ``scale = max(|x[i]|, |x[j]|)``
     (and at least 1 with ``unit_scale``). An exactly equal pair always takes
-    the limit form, since its gap is zero. Both forms are evaluated and one
+    the limit form, since its gap is zero. A gap above ``2**126`` in f32 can give
+    a zero secant where the backend flushes subnormals; the terms are not scaled,
+    because that slowed ordinary inputs by up to 5 %. Both forms are evaluated and one
     is selected, so the secant's denominator is replaced by one on the pairs
     it does not serve, which keeps the discarded value finite.
     """
@@ -1444,7 +1601,8 @@ def eig3_divided_differences(r, f0, f1, f2, d0, d1, d2):
 
 
 @_taichi_scope
-def eig3_derivative_apply(r, g, H):
+@_with_native_note
+def eig3_derivative_apply(r, g, H, *, native=False):
     """``sum_{i,j} g_ij P_i H P_j`` for a ``SymEig3`` ``r`` (``P_i = v_i v_i^T``), a 3x3 matrix.
 
     ``g`` is a 3x3 matrix of ``r.dtype``, normally from
@@ -1459,11 +1617,15 @@ def eig3_derivative_apply(r, g, H):
     dt = _decomposition("eig3_derivative_apply", r)
     G = _matrix3("eig3_derivative_apply", "g", g, dt)
     H = _matrix3("eig3_derivative_apply", "H", H, dt)
+    out = _generated_of("eig3_derivative_apply", r, dt, native, G, H)
+    if out is not None:
+        return out
     return _derivative_apply(r, dt, _matrix_pairs(G), H)
 
 
 @_taichi_scope
-def eig3_derivative_full(r, g):
+@_with_native_note
+def eig3_derivative_full(r, g, *, native=False):
     """The derivative operator ``D[i,j,k,l] = sum_{a,b} g_ab (v_a)_i (v_b)_j (v_a)_k (v_b)_l`` as a ``T4``.
 
     A 9x9 matrix ``M[3i + j, 3k + l] = D[i, j, k, l]``, the storage of
@@ -1480,6 +1642,9 @@ def eig3_derivative_full(r, g):
     """
     dt = _decomposition("eig3_derivative_full", r)
     G = _matrix3("eig3_derivative_full", "g", g, dt)
+    out = _generated_of("eig3_derivative_full", r, dt, native, G)
+    if out is not None:
+        return out
     return _derivative_full(r, dt, _matrix_pairs(G))
 
 
@@ -1541,17 +1706,23 @@ _DLOG_DOC = """
 
 
 @_taichi_scope
-def dlog_apply(r, H, floor):
+def dlog_apply(r, H, floor, *, native=False):
     dt = _decomposition("dlog_apply", r)
     H = _matrix3("dlog_apply", "H", H, dt)
     fl = _scalar("dlog_apply", "floor", floor, dt, floor=True)
+    out = _generated_of("dlog_apply", r, dt, native, H, fl)
+    if out is not None:
+        return out
     return _derivative_apply(r, dt, _dlog_g(r, dt, fl), H)
 
 
 @_taichi_scope
-def dlog_full(r, floor):
+def dlog_full(r, floor, *, native=False):
     dt = _decomposition("dlog_full", r)
     fl = _scalar("dlog_full", "floor", floor, dt, floor=True)
+    out = _generated_of("dlog_full", r, dt, native, fl)
+    if out is not None:
+        return out
     return _derivative_full(r, dt, _dlog_g(r, dt, fl))
 
 
@@ -1560,12 +1731,14 @@ dlog_apply.__doc__ = (
 
     ``eig3_derivative_apply`` with the divided differences below."""
     + _DLOG_DOC
+    + _NATIVE_NOTE
 )
 dlog_full.__doc__ = (
     """Derivative of :func:`spd_log` of a ``SymEig3`` ``r`` as a ``T4`` (9x9, see :func:`eig3_derivative_full`).
 
     ``eig3_derivative_full`` with the divided differences below."""
     + _DLOG_DOC
+    + _NATIVE_NOTE
 )
 
 _DEXP_DOC = """
@@ -1579,15 +1752,21 @@ _DEXP_DOC = """
 
 
 @_taichi_scope
-def dexp_apply(r, H):
+def dexp_apply(r, H, *, native=False):
     dt = _decomposition("dexp_apply", r)
     H = _matrix3("dexp_apply", "H", H, dt)
+    out = _generated_of("dexp_apply", r, dt, native, H)
+    if out is not None:
+        return out
     return _derivative_apply(r, dt, _dexp_g(r, dt), H)
 
 
 @_taichi_scope
-def dexp_full(r):
+def dexp_full(r, *, native=False):
     dt = _decomposition("dexp_full", r)
+    out = _generated_of("dexp_full", r, dt, native)
+    if out is not None:
+        return out
     return _derivative_full(r, dt, _dexp_g(r, dt))
 
 
@@ -1596,12 +1775,14 @@ dexp_apply.__doc__ = (
 
     ``eig3_derivative_apply`` with the divided differences below."""
     + _DEXP_DOC
+    + _NATIVE_NOTE
 )
 dexp_full.__doc__ = (
     """Derivative of :func:`sym_exp` of a ``SymEig3`` ``r`` as a ``T4`` (9x9, see :func:`eig3_derivative_full`).
 
     ``eig3_derivative_full`` with the divided differences below."""
     + _DEXP_DOC
+    + _NATIVE_NOTE
 )
 
 _DSQRT_DOC = """
@@ -1621,17 +1802,23 @@ _DSQRT_DOC = """
 
 
 @_taichi_scope
-def dsqrt_apply(r, H, floor):
+def dsqrt_apply(r, H, floor, *, native=False):
     dt = _decomposition("dsqrt_apply", r)
     H = _matrix3("dsqrt_apply", "H", H, dt)
     fl = _scalar("dsqrt_apply", "floor", floor, dt, floor=True)
+    out = _generated_of("dsqrt_apply", r, dt, native, H, fl)
+    if out is not None:
+        return out
     return _derivative_apply(r, dt, _dsqrt_g(r, dt, fl), H)
 
 
 @_taichi_scope
-def dsqrt_full(r, floor):
+def dsqrt_full(r, floor, *, native=False):
     dt = _decomposition("dsqrt_full", r)
     fl = _scalar("dsqrt_full", "floor", floor, dt, floor=True)
+    out = _generated_of("dsqrt_full", r, dt, native, fl)
+    if out is not None:
+        return out
     return _derivative_full(r, dt, _dsqrt_g(r, dt, fl))
 
 
@@ -1640,12 +1827,14 @@ dsqrt_apply.__doc__ = (
 
     ``eig3_derivative_apply`` with the divided differences below."""
     + _DSQRT_DOC
+    + _NATIVE_NOTE
 )
 dsqrt_full.__doc__ = (
     """Derivative of the square root of a ``SymEig3`` ``r`` as a ``T4`` (9x9, see :func:`eig3_derivative_full`).
 
     ``eig3_derivative_full`` with the divided differences below."""
     + _DSQRT_DOC
+    + _NATIVE_NOTE
 )
 
 _POSITIVE_DOC = """
@@ -1677,15 +1866,21 @@ _POSITIVE_DOC = """
 
 
 @_taichi_scope
-def positive_part_tangent_apply(r, H):
+def positive_part_tangent_apply(r, H, *, native=False):
     dt = _decomposition("positive_part_tangent_apply", r)
     H = _matrix3("positive_part_tangent_apply", "H", H, dt)
+    out = _generated_of("positive_part_tangent_apply", r, dt, native, H)
+    if out is not None:
+        return out
     return _derivative_apply(r, dt, _positive_g(r, dt), H)
 
 
 @_taichi_scope
-def positive_part_tangent_full(r):
+def positive_part_tangent_full(r, *, native=False):
     dt = _decomposition("positive_part_tangent_full", r)
+    out = _generated_of("positive_part_tangent_full", r, dt, native)
+    if out is not None:
+        return out
     return _derivative_full(r, dt, _positive_g(r, dt))
 
 
@@ -1694,12 +1889,14 @@ positive_part_tangent_apply.__doc__ = (
 
     ``eig3_derivative_apply`` with the coefficients below."""
     + _POSITIVE_DOC
+    + _NATIVE_NOTE
 )
 positive_part_tangent_full.__doc__ = (
     """Tangent of :func:`positive_part` of a ``SymEig3`` ``r`` as a ``T4`` (9x9, see :func:`eig3_derivative_full`).
 
     ``eig3_derivative_full`` with the coefficients below."""
     + _POSITIVE_DOC
+    + _NATIVE_NOTE
 )
 
 def _scaled_jacobi_rotate(a, p, q, dt):
@@ -1734,7 +1931,8 @@ def _scaled_jacobi_rotate(a, p, q, dt):
 
 
 @_taichi_scope
-def sym_eigvals3_scaled_jacobi(A):
+@_with_native_note
+def sym_eigvals3_scaled_jacobi(A, *, native=False):
     """``(evals, status)``: eigenvalues of a symmetric 3x3 by eight scaled cyclic Jacobi sweeps.
 
     A port of the eigenvalue-only solver of an existing yield-criterion
@@ -1766,6 +1964,9 @@ def sym_eigvals3_scaled_jacobi(A):
     numbers to zero such a matrix gives zeros.
     """
     A, dt, key = _operand("sym_eigvals3_scaled_jacobi", A)
+    out = _generated("sym_eigvals3_scaled_jacobi", dt, native, (A,))
+    if out is not None:
+        return out[0], out[1]
     zero = _c(dt, 0.0)
     scale = _ops.abs(_at(A, 0, 0))
     for i, j in ((1, 1), (2, 2), (0, 1), (0, 2), (1, 2)):
@@ -1774,7 +1975,7 @@ def sym_eigvals3_scaled_jacobi(A):
     positive = scale > zero
     divisor = _local(_sel(positive, scale, _c(dt, 1.0)))
     read = {(0, 0): (0, 0), (1, 1): (1, 1), (2, 2): (2, 2), (0, 1): (0, 1), (0, 2): (2, 0), (1, 2): (2, 1)}
-    a = {ij: _local(_at(A, *src) / divisor) for ij, src in read.items()}
+    a = {ij: _local(_safe_ratio(_at(A, *src), divisor, dt)) for ij, src in read.items()}
     for _ in range(_SCALED_JACOBI_SWEEPS):
         for p, q in _PAIRS:
             _scaled_jacobi_rotate(a, p, q, dt)
@@ -1823,13 +2024,14 @@ def eig3_min_normalized_gap(evals):
     scale = _local(_ops.max(_ops.abs(x[0]), _ops.max(_ops.abs(x[1]), _ops.abs(x[2]))))
     positive = scale > zero
     smallest = _ops.min(_ops.abs(x[1] - x[0]), _ops.min(_ops.abs(x[2] - x[0]), _ops.abs(x[2] - x[1])))
-    gap = _local(_ops.max(zero, _ops.min(one, smallest / _sel(positive, scale, one))))
+    gap = _local(_ops.max(zero, _ops.min(one, _safe_ratio(smallest, _sel(positive, scale, one), dt))))
     tol = _c(dt, _GAP_REPEATED_EPS * _EPS[key])
     return _local(_sel(positive, _sel(gap <= tol, zero, gap), zero))
 
 
 @_taichi_scope
-def skew_exp(W):
+@_with_native_note
+def skew_exp(W, *, native=False):
     """``exp(W)`` of a skew-symmetric 3x3 ``W`` by Rodrigues' formula, a 3x3 rotation.
 
     Only the entries above the diagonal are read: ``W`` stands for the skew
@@ -1852,6 +2054,9 @@ def skew_exp(W):
     non-finite output; there is no status.
     """
     W, dt, _ = _operand("skew_exp", W, "W")
+    out = _generated("skew_exp", dt, native, (W,))
+    if out is not None:
+        return out[0]
     return _make_matrix(_rodrigues(dt, _local(_at(W, 0, 1)), _local(_at(W, 0, 2)), _local(_at(W, 1, 2))), dt)
 
 
@@ -1890,7 +2095,8 @@ def _rodrigues(dt, w01, w02, w12):
 
 
 @_taichi_scope
-def sym_expm(A, *, method=_DEFAULT_METHOD):
+@_with_native_note
+def sym_expm(A, *, method=_DEFAULT_METHOD, native=False):
     """Exponential of a symmetric 3x3 f32 or f64 matrix, ``sym_exp(sym_eig3(A, method=method))``.
 
     A symmetric 3x3 matrix ``sum_k exp(evals[k]) v_k v_k^T`` with the
@@ -1903,8 +2109,9 @@ def sym_expm(A, *, method=_DEFAULT_METHOD):
     ``method``, its default (``"closed_form_tight"``) and the shape, dtype
     and ``method`` errors are those of :func:`sym_eig3`.
     """
-    body = _method_body("sym_expm", method)
-    A, dt, key = _operand("sym_expm", A)
+    A, dt, key, out, body = _decomposed("sym_expm", "sym_expm", A, method, native)
+    if out is not None:
+        return out[0]
     evals, evecs, status = body(A, dt, key, True)
     r = SymEig3.from_tuple((_local(evals), _local(evecs), status), dt)
     return _apply(r, dt, [_ops.exp(e) for e in _evals(r)])
@@ -1914,7 +2121,7 @@ def _scaled_entries(F, dt):
     """``(amax, f)``: the largest absolute entry of ``F`` and ``F / amax`` as nested lists (``F`` if zero)."""
     amax = _local(_max_abs9(F))
     divisor = _local(_sel(amax > _c(dt, 0.0), amax, _c(dt, 1.0)))
-    return amax, [[_local(_at(F, i, j) / divisor) for j in range(3)] for i in range(3)]
+    return amax, [[_local(_safe_ratio(_at(F, i, j), divisor, dt)) for j in range(3)] for i in range(3)]
 
 
 def _gram(dt, f):
@@ -1964,18 +2171,13 @@ def _unit_perpendicular(dt, u):
     ]
 
 
-def _cofactors(x):
-    """Cofactor matrix of the nested-list 3x3 ``x``: ``x^{-T} = cof / det``, ``det = sum_j x[0][j] cof[0][j]``."""
-    return [
-        [
-            _local(
-                x[(i + 1) % 3][(j + 1) % 3] * x[(i + 2) % 3][(j + 2) % 3]
-                - x[(i + 1) % 3][(j + 2) % 3] * x[(i + 2) % 3][(j + 1) % 3]
-            )
-            for j in range(3)
-        ]
-        for i in range(3)
-    ]
+def _cofactors(dt, x):
+    """Cofactor matrix of the nested-list 3x3 ``x``: ``x^{-T} = cof / det``, ``det = sum_j x[0][j] cof[0][j]``.
+
+    Delegates to :func:`taichi.nw.tensors.cofactor`, which forms the same entries in the same term order.
+    """
+    cof = _local(_tensors.cofactor(_make_matrix(x, dt)))
+    return [[_local(_impl.subscript(None, cof, i, j)) for j in range(3)] for i in range(3)]
 
 
 def _polar_newton(dt, f):
@@ -1994,14 +2196,16 @@ def _polar_newton(dt, f):
     x = f
     det_f = None
     for k in range(POLAR_NEWTON_ITERATIONS):
-        cof = _cofactors(x)
+        cof = _cofactors(dt, x)
         det = _local(x[0][0] * cof[0][0] + x[0][1] * cof[0][1] + x[0][2] * cof[0][2])
         if det_f is None:
             det_f = det
         inv_det = _local(one / _sel(det != zero, det, one))
         if k < POLAR_NEWTON_SCALED_ITERATIONS:
-            nx = _local(sum((x[i][j] * x[i][j] for i in range(3) for j in range(3)), zero))
-            nc = _local(sum((cof[i][j] * cof[i][j] for i in range(3) for j in range(3)), zero))
+            # Summed from the first square, not from a zero: zero plus a square is that square,
+            # bit for bit, since a square is never a negative zero.
+            nx = _local(_sum_terms(x[i][j] * x[i][j] for i in range(3) for j in range(3)))
+            nc = _local(_sum_terms(cof[i][j] * cof[i][j] for i in range(3) for j in range(3)))
             ratio = _sel(nx > zero, nc / _sel(nx > zero, nx, one), one)
             # |X^{-1}|_F / |X|_F = (|cof|_F / |X|_F) / |det|.
             g = _local(_ops.sqrt(_ops.sqrt(ratio) * _ops.abs(inv_det)))
@@ -2267,7 +2471,7 @@ def _polar_qdwh(dt, key, f):
     alpha = _local(_ops.sqrt(_sum_terms(f[i][j] * f[i][j] for i in range(3) for j in range(3))))
     inv_alpha = _local(one / _sel(alpha > zero, alpha, one))
     x = [[_local(f[i][j] * inv_alpha) for j in range(3)] for i in range(3)]
-    cof = _cofactors(x)
+    cof = _cofactors(dt, x)
     det = _local(x[0][0] * cof[0][0] + x[0][1] * cof[0][1] + x[0][2] * cof[0][2])
     ncof = _local(_ops.sqrt(_sum_terms(cof[i][j] * cof[i][j] for i in range(3) for j in range(3))))
     ell = _local(_ops.abs(det) / _sel(ncof > zero, ncof, one))
@@ -2282,15 +2486,27 @@ def _polar_qdwh(dt, key, f):
 
 
 @_taichi_scope
-def polar3(F, *, method=_DEFAULT_POLAR_METHOD):
+@_with_native_note_of_newton
+def polar3(F, *, method=_DEFAULT_POLAR_METHOD, native=False):
     """``(R, U, status)``: right polar decomposition ``F = R U`` of a 3x3 f32 or f64 ``F``.
 
     ``method`` is a Python string fixed when the kernel is compiled:
-    ``"newton"`` (the default, ``det F > 0`` only) or ``"qdwh"`` (every
-    finite ``F``); any other value raises ``TaichiSyntaxError``. Both work
-    on ``Fs = F / amax`` (``amax`` the largest absolute entry) and return
-    ``U = amax (R^T Fs + Fs^T R) / 2``, exactly symmetric (its upper triangle
-    is mirrored).
+    ``"jacobi"`` (the default) and ``"newton"`` require ``det F > 0`` and
+    reject near-singular inputs as described below. ``"qdwh"`` accepts every
+    finite ``F``. Other values raise ``TaichiSyntaxError``. All three use
+    ``Fs = F / amax``, where ``amax`` is the largest absolute entry.
+
+    ``method="jacobi"`` uses the one-sided SVD of ``Fs = L diag(s) V^T``.
+    It returns ``R = L V^T`` and the mirrored upper triangle of
+    ``amax V diag(s) V^T``. Nonfinite input gives ``STATUS_NONFINITE``.
+    A nonpositive determinant of R or a scaled smallest singular value at
+    or below machine epsilon gives ``STATUS_OUTSIDE_DOMAIN``, as does a
+    nonfinite scaled stretch. Both failures return zero matrices.
+    Otherwise the status is ``STATUS_OK``. The fixed sweeps have no
+    convergence test and never return ``STATUS_NOT_CONVERGED``. Near rank loss the rotation is
+    sensitive to rounding even when reconstruction is accurate.
+
+    Newton and QDWH form ``U = amax (R^T Fs + Fs^T R) / 2`` and mirror the upper triangle.
 
     ``method="newton"``. ``R`` is proper orthogonal and ``U`` symmetric
     positive definite; ``R`` is unique on this domain. Algorithm (the
@@ -2333,6 +2549,19 @@ def polar3(F, *, method=_DEFAULT_POLAR_METHOD):
     ``eps s_max``); the forward error of ``R``
     is of order ``eps`` times ``2 s_max / (s_min + s_mid)``, at most the
     condition number of ``F``.
+
+    Condition of that accuracy: the two smaller singular values are not both
+    small. The determinant ``s_0 s_1 s_2`` is computed from cofactors with an
+    error of order ``eps s_0**2`` (``eps s_0 s_1`` at best), so with
+    ``s_1 s_2`` near or below ``eps s_0**2`` its sign and the inverse of the
+    first step are rounding noise. Measured in f64 with singular values
+    ``(1, d, d)``: at ``d = 1e-9`` some matrices are refused with
+    ``STATUS_OUTSIDE_DOMAIN`` and at ``d = 1e-10`` about half; of those
+    accepted, ``R U - F`` reaches about ``3e3 eps`` at ``d = 1e-11`` and
+    ``5e5 eps`` at ``d = 1e-12``, with ``STATUS_OK``. With one small singular
+    value, ``(1, 1, d)``, the statements above hold at every ``d``. In f32
+    the same holds with its ``eps``. This applies to the native statement as
+    to the inline form.
 
     Status (Newton): ``STATUS_OK``; ``STATUS_NONFINITE`` for an infinite or NaN entry;
     ``STATUS_NOT_CONVERGED`` if the Jacobi solve of the stretch reports it;
@@ -2417,7 +2646,10 @@ def polar3(F, *, method=_DEFAULT_POLAR_METHOD):
 
     Accuracy: ``R`` orthogonal to a small multiple of ``eps`` and
     ``R U = F`` to a small multiple of ``eps s_max`` at every condition
-    number, singular ``F`` included. Nakatsukasa and Higham (SIAM J. Matrix
+    number, singular ``F`` included, unless the two smaller singular values
+    are both small: measured in f64 with singular values ``(1, d, d)``,
+    ``R U - F`` reaches about ``4e5 eps`` at ``d = 1e-10`` with
+    ``STATUS_OK``. Nakatsukasa and Higham (SIAM J. Matrix
     Anal. Appl. 33, 2012) prove QDWH backward stable with a QR factorisation
     that uses column pivoting and row sorting; this QR does not pivot, and
     the bound rests on that analysis and on the tests. The forward error of
@@ -2434,6 +2666,9 @@ def polar3(F, *, method=_DEFAULT_POLAR_METHOD):
     """
     method = _polar_method("polar3", method)
     F, dt, key = _operand("polar3", F, "F")
+    out = _generated_polar("polar3", method, dt, native, (F,))
+    if out is not None:
+        return out[0], out[1], out[2]
     i32 = _primitive_types.i32
     zero = _c(dt, 0.0)
     amax, f = _scaled_entries(F, dt)
@@ -2446,10 +2681,20 @@ def polar3(F, *, method=_DEFAULT_POLAR_METHOD):
         u_out = {(i, j): _local(_sel(ok, amax * _at(Us, i, j), zero)) for i in range(3) for j in range(i, 3)}
         U_out = _make_matrix([[_sym(u_out, i, j) for j in range(3)] for i in range(3)], dt)
         return R_out, U_out, status
-    R, det = _polar_newton(dt, f)
-    Us = _polar_stretch(dt, R, f)
-    evals, _, eig_status = _jacobi(Us, dt, key, False)
-    smin = _at(_local(evals), 0)
+    if method == "jacobi":
+        u, s, v = _jacobi_factors(dt, key, f, zero, _c(dt, 1.0))
+        R = [[_local(_sum_terms([u[k][i] * v[k][j] for k in range(3)])) for j in range(3)] for i in range(3)]
+        upper = {(i, j): _local(_sum_terms([v[k][i] * s[k] * v[k][j] for k in range(3)]))
+                 for i in range(3) for j in range(i, 3)}
+        Us = _make_matrix([[_sym(upper, i, j) for j in range(3)] for i in range(3)], dt)
+        det = _det3(R)
+        smin = s[2]
+        eig_status = _nonfinite_status(Us, key)
+    else:
+        R, det = _polar_newton(dt, f)
+        Us = _polar_stretch(dt, R, f)
+        evals, _, eig_status = _jacobi(Us, dt, key, False)
+        smin = _at(_local(evals), 0)
     nonfinite = _nonfinite_status(F, key)
     outside = (det <= zero) | (eig_status == STATUS_NONFINITE) | (smin <= _c(dt, _EPS[key]))
     status = _local(
@@ -2467,7 +2712,8 @@ def polar3(F, *, method=_DEFAULT_POLAR_METHOD):
 
 
 @_taichi_scope
-def polar3_rotation_jvp(R, U, H):
+@_with_native_note
+def polar3_rotation_jvp(R, U, H, *, native=False):
     """Derivative ``dR`` of the polar rotation of :func:`polar3` in the direction ``H``, a 3x3 matrix.
 
     ``R`` and ``U`` are the factors of ``F = R U`` (``R`` proper orthogonal,
@@ -2492,6 +2738,9 @@ def polar3_rotation_jvp(R, U, H):
     order ``eps`` times the condition number of ``Y``,
     ``(u_max + u_mid) / (u_min + u_mid)``, at most that of ``U``.
 
+    Range: on backends that flush subnormals the result is zero where ``tr U`` is
+    above ``2**126`` in f32, about 8.5e37, because its reciprocal is flushed.
+
     Outside the domain: when ``tr U <= 0`` or the determinant of the scaled
     ``Y`` is not positive the result is zero, so the payload of
     :func:`polar3` with a nonzero status (``U = 0``) gives zero.
@@ -2499,6 +2748,9 @@ def polar3_rotation_jvp(R, U, H):
     R, dt, _ = _operand("polar3_rotation_jvp", R, "R")
     U = _matrix3("polar3_rotation_jvp", "U", U, dt)
     H = _matrix3("polar3_rotation_jvp", "H", H, dt)
+    out = _generated("polar3_rotation_jvp", dt, native, (R, U, H))
+    if out is not None:
+        return out[0]
     r =[[_local(_at(R, i, j)) for j in range(3)] for i in range(3)]
     h = [[_at(H, i, j) for j in range(3)] for i in range(3)]
     # K = R^T H; m = axial(K - K^T).
@@ -2553,14 +2805,103 @@ def _skew_sylvester(dt, u, m):
     ]
 
 
+def _complete_svd(dt, key, v, y, zero, one, *, swept=False):
+    n = [_local(_dot_list(yk, yk)) for yk in y]
+    for i, j in ((0, 1), (1, 2), (0, 1)):
+        swap = n[i] < n[j]
+        n[i], n[j] = _local(_sel(swap, n[j], n[i])), _local(_sel(swap, n[i], n[j]))
+        for c in range(3):
+            yi, yj = y[i][c], y[j][c]
+            y[i][c], y[j][c] = _local(_sel(swap, yj, yi)), _local(_sel(swap, yi, yj))
+            vi, vj = v[i][c], v[j][c]
+            v[i][c], v[j][c] = _local(_sel(swap, vj, vi)), _local(_sel(swap, vi, vj))
+    s0 = _local(_ops.sqrt(n[0]))
+    tol = _local(_c(dt, _EPS[key]) * s0)
+    k0 = s0 > zero
+    inv0 = _local(one / _sel(k0, s0, one))
+    e0 = [one, zero, zero]
+    u0 = [_local(_sel(k0, y[0][c] * inv0, e0[c])) for c in range(3)]
+    d1 = _local(_dot_list(u0, y[1]))
+    z1 = [_local(y[1][c] - d1 * u0[c]) for c in range(3)]
+    s1 = _local(_ops.min(_ops.sqrt(_dot_list(z1, z1)), s0))
+    k1 = s1 > tol
+    inv1 = _local(one / _sel(k1, s1, one))
+    perp = _unit_perpendicular(dt, u0)
+    u1 = [_local(_sel(k1, z1[c] * inv1, perp[c])) for c in range(3)]
+    w = _cross_list(u0, u1)
+    p2 = _local(_dot_list(w, y[2]))
+    s2 = _local(_ops.min(_ops.abs(p2), s1))
+    if swept:
+        # A completed second column can point along y[2]. Its cross
+        # product then loses the third value even for a diagonal input.
+        s2 = _local(_sel(k1, s2, _ops.min(_ops.sqrt(n[2]), s1)))
+    negative = p2 < zero
+    u2 = [_local(_sel(negative, -w[c], w[c])) for c in range(3)]
+    return (u0, u1, u2), (s0, s1, s2)
+
+
+def _jacobi_factors(dt, key, f, zero, one):
+    gram = _gram(dt, f)
+    # v[k]: unit vector of the k-th largest root of Fs^T Fs.
+    _, evecs = _cf_tight_sym_eig3(gram)
+    evecs = _local(evecs)
+    v = [[_local(_at(evecs, i, 2 - k)) for i in range(3)] for k in range(3)]
+    y = [[_local(f[i][0] * v[k][0] + f[i][1] * v[k][1] + f[i][2] * v[k][2]) for i in range(3)] for k in range(3)]
+    # Recompute pivots from F V because rounding the Gram matrix
+    # can erase the distinction between the two smaller directions.
+    for _ in range(2):
+        for p, q in _PAIRS:
+            _, cs, sn = _jacobi_angle(
+                _local(_dot_list(y[p], y[p])), _local(_dot_list(y[q], y[q])), _local(_dot_list(y[p], y[q])), dt, key
+            )
+            for columns in (v, y):
+                for i in range(3):
+                    x, z = columns[p][i], columns[q][i]
+                    columns[p][i] = _local(cs * x - sn * z)
+                    columns[q][i] = _local(sn * x + cs * z)
+    u, s = _complete_svd(dt, key, v, y, zero, one, swept=True)
+    return u, s, v
+
+
+def _one_sided_svd(F, dt, key, amax, f, zero, one):
+    (u0, u1, u2), (s0, s1, s2), v = _jacobi_factors(dt, key, f, zero, one)
+    status = _nonfinite_status(F, key)
+    ok = status == STATUS_OK
+    U = _make_matrix(
+        [[_sel(ok, uk[i], zero) for k, uk in enumerate((u0, u1, u2))] for i in range(3)],
+        dt,
+    )
+    s = _make_matrix(
+        [_sel(ok, amax * sk, zero) for k, sk in enumerate((s0, s1, s2))], dt
+    )
+    V = _make_matrix([[_sel(ok, v[k][i], zero) for k in range(3)] for i in range(3)], dt)
+    return U, s, V, status
+
+
 @_taichi_scope
-def svd3(F, *, method=_DEFAULT_POLAR_METHOD):
+@_with_native_note_of_newton
+def svd3(F, *, method=_DEFAULT_SVD_METHOD, native=False):
     """``(U, s, V, status)``: singular value decomposition ``F = U diag(s) V^T`` of a 3x3 f32 or f64 ``F``.
 
-    ``method`` (``"newton"``, the default, or ``"qdwh"``; a Python string
-    fixed when the kernel is compiled, ``TaichiSyntaxError`` otherwise) is
-    the method of :func:`polar3` used for the polar factor ``R`` of the
-    polar route below. The routing tests are the same for both methods.
+    ``method`` is a string fixed when the kernel is compiled: ``"jacobi"``
+    (the default), ``"newton"`` or ``"qdwh"``. The last two use the corresponding
+    iteration of :func:`polar3` on the polar route.
+
+    ``"jacobi"`` starts from closed-form eigenvectors of the scaled Gram
+    matrix and applies two one-sided Jacobi sweeps directly to the scaled
+    input times those vectors. It uses the rank-loss completion below,
+    except that when the second left column is completed, the third singular
+    value comes from the length of the third rotated column, capped at the
+    second value. It keeps its accuracy for graded spectra, where the polar
+    methods lose theirs. With two sweeps, measured absolute singular value
+    errors were at most 16 eps times the largest singular value on the tested
+    inputs without overflow or flushing. Tiny singular values need not be
+    relatively accurate.
+
+    Only nonfinite input gives a failure status for ``"jacobi"``. A singular
+    value can overflow to infinity with ``STATUS_OK`` even for finite input,
+    for example when all nine f32 entries are 3.4e38. Backends that flush
+    subnormals to zero can lose the entire input at tiny scales.
 
     ``s`` is a 3-vector, descending and non-negative; ``U`` and ``V`` are
     orthogonal. Signs of the columns, and so ``det U`` and ``det V``, are
@@ -2569,7 +2910,7 @@ def svd3(F, *, method=_DEFAULT_POLAR_METHOD):
     that choice (reconstruction, ``U^T U``, ``V^T V``, ``s``, cluster
     projectors, ``U V^T`` for nonsingular ``F``).
 
-    Algorithm, on ``Fs = F / amax`` (``amax`` the largest absolute entry),
+    Polar methods, on ``Fs = F / amax`` (``amax`` the largest absolute entry),
     with ``sigma = -1`` when ``det Fs < 0`` and ``+1`` otherwise, so that
     ``G = sigma Fs`` has a non-negative determinant:
 
@@ -2600,7 +2941,14 @@ def svd3(F, *, method=_DEFAULT_POLAR_METHOD):
 
     Both routes are evaluated and one is selected. Finally ``s`` is
     multiplied by ``amax``. ``F = U diag(s) V^T`` holds to a small multiple
-    of ``eps amax`` and ``U``, ``V`` are orthogonal to rounding. Accuracy of
+    of ``eps amax`` and ``U``, ``V`` are orthogonal to rounding, on one
+    condition, as for :func:`polar3` with Newton or QDWH: the two smaller singular values are
+    not both small. With ``method="newton"`` the determinant test then rests
+    on rounding noise and may send the matrix to the rank-loss route; measured
+    in f64, singular values ``(1, 1e-6, 1e-12)`` and ``(1, 1e-7, 1e-14)``
+    leave ``U diag(s) V^T - F`` at up to ``2e5`` and ``2e6 eps`` with
+    ``STATUS_OK``, where ``"qdwh"`` is accurate; with ``(1, d, d)`` both
+    methods lose accuracy as stated for :func:`polar3`. Accuracy of
     ``s``: absolute errors of order ``eps s_max`` on the polar route; on the
     rank-loss route the same unless the nonzero part is strongly graded,
     where a singular value much smaller than the next larger one, ``s_j``,
@@ -2611,11 +2959,18 @@ def svd3(F, *, method=_DEFAULT_POLAR_METHOD):
     route reports it. With every status other than ``STATUS_OK`` all three
     outputs are zero, as for ``SymEig3``: the caller checks ``status``.
     """
-    method = _polar_method("svd3", method)
+    if not isinstance(method, str) or method not in _SVD_METHODS:
+        raise _TaichiSyntaxError(f"ti.nw.spectral.svd3: method must be 'newton', 'qdwh' or 'jacobi', got {method!r}")
+    method = _SVD_METHODS[_SVD_METHODS.index(method)]
     F, dt, key = _operand("svd3", F, "F")
+    out = _generated_polar("svd3", method, dt, native, (F,))
+    if out is not None:
+        return out[0], out[1], out[2], out[3]
     zero = _c(dt, 0.0)
     one = _c(dt, 1.0)
     amax, f = _scaled_entries(F, dt)
+    if method == "jacobi":
+        return _one_sided_svd(F, dt, key, amax, f, zero, one)
     # Polar route.
     sigma = _local(_sel(_det3(f) < zero, -one, one))
     g = [[_local(sigma * f[i][j]) for j in range(3)] for i in range(3)]
@@ -2642,33 +2997,7 @@ def svd3(F, *, method=_DEFAULT_POLAR_METHOD):
     # v[k]: unit vector of the k-th largest root of Fs^T Fs.
     v = [[_local(_at(evecs, i, 2 - k)) for i in range(3)] for k in range(3)]
     y = [[_local(f[i][0] * v[k][0] + f[i][1] * v[k][1] + f[i][2] * v[k][2]) for i in range(3)] for k in range(3)]
-    n = [_local(_dot_list(yk, yk)) for yk in y]
-    for i, j in ((0, 1), (1, 2), (0, 1)):
-        swap = n[i] < n[j]
-        n[i], n[j] = _local(_sel(swap, n[j], n[i])), _local(_sel(swap, n[i], n[j]))
-        for c in range(3):
-            yi, yj = y[i][c], y[j][c]
-            y[i][c], y[j][c] = _local(_sel(swap, yj, yi)), _local(_sel(swap, yi, yj))
-            vi, vj = v[i][c], v[j][c]
-            v[i][c], v[j][c] = _local(_sel(swap, vj, vi)), _local(_sel(swap, vi, vj))
-    s0 = _local(_ops.sqrt(n[0]))
-    tol = _local(_c(dt, _EPS[key]) * s0)
-    k0 = s0 > zero
-    inv0 = _local(one / _sel(k0, s0, one))
-    e0 = [one, zero, zero]
-    u0 = [_local(_sel(k0, y[0][c] * inv0, e0[c])) for c in range(3)]
-    d1 = _local(_dot_list(u0, y[1]))
-    z1 = [_local(y[1][c] - d1 * u0[c]) for c in range(3)]
-    s1 = _local(_ops.min(_ops.sqrt(_dot_list(z1, z1)), s0))
-    k1 = s1 > tol
-    inv1 = _local(one / _sel(k1, s1, one))
-    perp = _unit_perpendicular(dt, u0)
-    u1 = [_local(_sel(k1, z1[c] * inv1, perp[c])) for c in range(3)]
-    w = _cross_list(u0, u1)
-    p2 = _local(_dot_list(w, y[2]))
-    s2 = _local(_ops.min(_ops.abs(p2), s1))
-    negative = p2 < zero
-    u2 = [_local(_sel(negative, -w[c], w[c])) for c in range(3)]
+    (u0, u1, u2), (s0, s1, s2) = _complete_svd(dt, key, v, y, zero, one)
     status = _nonfinite_status(F, key)
     i32 = _primitive_types.i32
     status = _local(
@@ -2744,8 +3073,7 @@ _DECOMPOSITION_OPERATIONS = (
     "dominant_projector",
 )
 
-# Decompositions whose method keyword selects the polar iteration
-# (_POLAR_METHODS, default _DEFAULT_POLAR_METHOD).
+# Both decompositions accept one-sided Jacobi, Newton and QDWH.
 _POLAR_METHOD_OPERATIONS = ("polar3", "svd3")
 
 

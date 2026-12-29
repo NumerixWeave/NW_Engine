@@ -4,6 +4,7 @@
 
 #include "program.h"
 
+#include "taichi/inc/constants.h"
 #include "taichi/ir/statements.h"
 #include "taichi/program/extension.h"
 #include "taichi/codegen/cpu/codegen_cpu.h"
@@ -237,9 +238,31 @@ void Program::destroy_snode_tree(SNodeTree *snode_tree) {
   free_snode_tree_ids_.push(snode_tree->id());
 }
 
+void Program::check_snode_tree_limit() const {
+  // LLVMRuntime::roots has a fixed length and is indexed by the tree id
+  // without a bounds check. DX12 compiles through LLVM but has no such runtime.
+  const Arch arch = compile_config_.arch;
+  if (!arch_uses_llvm(arch) || arch == Arch::dx12) {
+    return;
+  }
+  const std::size_t num_live =
+      snode_trees_.size() - free_snode_tree_ids_.size();
+  if (num_live >= static_cast<std::size_t>(kMaxNumSnodeTreesLlvm)) {
+    TI_ERROR(
+        "Cannot create another SNode tree: {} trees are live and the {} "
+        "backend holds at most {}. Fields declared after earlier ones were "
+        "used get a tree of their own. Place more fields in one tree, by "
+        "declaring them before the first use of any of them or with one "
+        "ti.FieldsBuilder, or free trees with SNodeTree.destroy() or "
+        "ti.reset().",
+        num_live, arch_name(arch), kMaxNumSnodeTreesLlvm);
+  }
+}
+
 SNodeTree *Program::add_snode_tree(std::unique_ptr<SNode> root,
                                    bool compile_only) {
-  const int id = allocate_snode_tree_id();
+  check_snode_tree_limit();
+  const int id = next_snode_tree_id();
   auto tree = std::make_unique<SNodeTree>(id, std::move(root));
   // Fields can survive a runtime reset, so generations span Program instances.
   static std::atomic<int64> next_generation{1};
@@ -249,6 +272,10 @@ SNodeTree *Program::add_snode_tree(std::unique_ptr<SNode> root,
     program_impl_->compile_snode_tree_types(tree.get());
   } else {
     program_impl_->materialize_snode_tree(tree.get(), result_buffer);
+  }
+  // Only now: a creation that failed above leaves its id free.
+  if (!free_snode_tree_ids_.empty()) {
+    free_snode_tree_ids_.pop();
   }
   if (id < snode_trees_.size()) {
     snode_trees_[id] = std::move(tree);
@@ -485,6 +512,12 @@ void Program::delete_ndarray(Ndarray *ndarray) {
   }
 }
 
+bool Program::owns_ndarray(const Ndarray *ndarray) const {
+  return !finalized_ &&
+         ndarrays_.count(const_cast<void *>(
+             static_cast<const void *>(ndarray))) != 0;
+}
+
 void Program::delete_argpack(ArgPack *argpack) {
   // [Note] Argpack memory deallocation
   // Argpack's memory allocation is managed by Taichi and Python can control
@@ -616,14 +649,9 @@ std::unique_ptr<AotModuleBuilder> Program::make_aot_module_builder(
   return nullptr;
 }
 
-int Program::allocate_snode_tree_id() {
-  if (free_snode_tree_ids_.empty()) {
-    return snode_trees_.size();
-  } else {
-    int id = free_snode_tree_ids_.top();
-    free_snode_tree_ids_.pop();
-    return id;
-  }
+int Program::next_snode_tree_id() const {
+  return free_snode_tree_ids_.empty() ? static_cast<int>(snode_trees_.size())
+                                      : free_snode_tree_ids_.top();
 }
 
 void Program::enqueue_compute_op_lambda(

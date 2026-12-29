@@ -43,7 +43,7 @@ from taichi.lang.matrix import MatrixField as _MatrixField
 from taichi.lang.ops import cast as _cast
 from taichi.nw.linalg import FieldLayoutError as _FieldLayoutError
 from taichi.nw.linalg import _coefficient, _coefficient_arg, _describe, _enabled, _given, _optional_views
-from taichi.nw.linalg import _validity_flag
+from taichi.nw.linalg import _plain_number, _validity_flag
 from taichi.nw.linalg import describe as _describe_float
 from taichi.types import primitive_types as _primitive_types
 from taichi.types.annotations import template as _template
@@ -353,6 +353,7 @@ class _RowGatherMatrix:
         leaves y unwritten. y must share storage with none of x, the values,
         the index fields, alpha and beta.
         """
+        alpha, beta = _plain_number(alpha), _plain_number(beta)
         self._check_open()
         self._check_extents()
         dp, di, dv = self._live()
@@ -362,7 +363,7 @@ class _RowGatherMatrix:
                 raise _FieldLayoutError(f"matvec y is stored in {role}")
         a = _coefficient_arg("matvec", "alpha", alpha, 1.0, "y", dy)
         b = _coefficient_arg("matvec", "beta", beta, 1.0, "y", dy)
-        beta_zero = not isinstance(beta, _Field) and float(beta) == 0.0
+        beta_zero = not isinstance(beta, _Field) and beta == 0.0
         _validity_flag(valid)
         _launch(self, x, y, a, b, valid, kinds, beta_zero, dv.dtype)
 

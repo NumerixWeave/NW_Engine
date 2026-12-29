@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 from typing import Any, Optional, Sequence, Union
 
 from taichi._lib import core as _ti_core
@@ -175,6 +176,8 @@ class FieldsBuilder:
 
     def _finalize(self, raise_warning, compile_only):
         self._check_not_finalized()
+        # Before anything changes, so that this builder can be finalized after a tree was destroyed.
+        impl.get_runtime().prog.check_snode_tree_limit()
         if self.empty and raise_warning:
             warning("Finalizing an empty FieldsBuilder!")
         self.finalized = True

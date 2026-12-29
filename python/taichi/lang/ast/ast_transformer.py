@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import ast
 import collections.abc
 import itertools
@@ -446,7 +447,7 @@ class ASTTransformer(Builder):
 
     @staticmethod
     def build_call_if_is_type(ctx, node, args, keywords):
-        func = node.func.ptr
+        func = primitive_types.canonical_type(node.func.ptr)
         if id(func) in primitive_types.type_ids:
             if len(args) != 1 or keywords:
                 raise TaichiSyntaxError("A primitive type can only decorate a single expression.")

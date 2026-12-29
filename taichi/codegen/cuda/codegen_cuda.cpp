@@ -3,6 +3,7 @@
 
 #include "taichi/codegen/cuda/codegen_cuda.h"
 
+#include <algorithm>
 #include <vector>
 #include <set>
 #include <functional>
@@ -380,6 +381,17 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     fast_reductions[PrimitiveTypeID::i32][AtomicOpType::max] = "reduce_max_i32";
     fast_reductions[PrimitiveTypeID::f32][AtomicOpType::max] = "reduce_max_f32";
 
+    fast_reductions[PrimitiveTypeID::i64][AtomicOpType::add] = "reduce_add_i64";
+    fast_reductions[PrimitiveTypeID::f64][AtomicOpType::add] = "reduce_add_f64";
+    fast_reductions[PrimitiveTypeID::i64][AtomicOpType::min] = "reduce_min_i64";
+    fast_reductions[PrimitiveTypeID::f64][AtomicOpType::min] = "reduce_min_f64";
+    fast_reductions[PrimitiveTypeID::i64][AtomicOpType::max] = "reduce_max_i64";
+    fast_reductions[PrimitiveTypeID::f64][AtomicOpType::max] = "reduce_max_f64";
+    // Addition modulo 2^64 is the same operation for i64 and u64.
+    fast_reductions[PrimitiveTypeID::u64][AtomicOpType::add] = "reduce_add_i64";
+    fast_reductions[PrimitiveTypeID::u64][AtomicOpType::min] = "reduce_min_u64";
+    fast_reductions[PrimitiveTypeID::u64][AtomicOpType::max] = "reduce_max_u64";
+
     fast_reductions[PrimitiveTypeID::i32][AtomicOpType::bit_and] =
         "reduce_and_i32";
     fast_reductions[PrimitiveTypeID::i32][AtomicOpType::bit_or] =
@@ -391,6 +403,7 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     if (fast_reductions.find(prim_type) == fast_reductions.end()) {
       return nullptr;
     }
+    // make_thread_local creates reductions with add, min and max only.
     TI_ASSERT(fast_reductions.at(prim_type).find(op) !=
               fast_reductions.at(prim_type).end());
     return call(fast_reductions.at(prim_type).at(op), llvm_val[stmt->dest],
@@ -623,7 +636,8 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
         builder->CreateAddrSpaceCast(ptr, ptr_ty_addrspace_1);
 
     // Create the load instruction.
-    llvm::LoadInst *load = builder->CreateLoad(ty, cast_ptr);
+    llvm::LoadInst *load =
+        align_to_component(builder->CreateLoad(ty, cast_ptr), ty);
 
     // Attach the !invariant.load metadata.
     llvm::MDNode *invariant_load_metadata =
@@ -635,9 +649,14 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   }
 
   void visit(GlobalLoadStmt *stmt) override {
-    if (auto get_ch = stmt->src->cast<GetChStmt>()) {
-      bool should_cache_as_read_only = current_offload->mem_access_opt.has_flag(
-          get_ch->output_snode, SNodeAccessFlag::read_only);
+    if (stmt->src->is<GetChStmt>()) {
+      // A load of a whole matrix covers the places of all components.
+      auto places = irpass::analysis::get_reached_places(stmt->src);
+      bool should_cache_as_read_only =
+          std::all_of(places.begin(), places.end(), [&](SNode *place) {
+            return current_offload->mem_access_opt.has_flag(
+                place, SNodeAccessFlag::read_only);
+          });
       create_global_load(stmt, should_cache_as_read_only);
     } else {
       create_global_load(stmt, false);
@@ -683,12 +702,17 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
       current_task->grid_dim = stmt->grid_dim;
       if (stmt->task_type == Type::range_for) {
         if (stmt->const_begin && stmt->const_end) {
-          int num_threads = stmt->end_value - stmt->begin_value;
-          int grid_dim = ((num_threads % stmt->block_dim) == 0)
-                             ? (num_threads / stmt->block_dim)
-                             : (num_threads / stmt->block_dim) + 1;
-          grid_dim = std::max(grid_dim, 1);
-          current_task->grid_dim = std::min(stmt->grid_dim, grid_dim);
+          current_task->grid_dim = OffloadedTask::get_range_for_grid_dim(
+              stmt->grid_dim, stmt->block_dim, stmt->begin_value,
+              stmt->end_value);
+        } else if ((stmt->const_begin || !stmt->begin_arg_index.empty()) &&
+                   (stmt->const_end || !stmt->end_arg_index.empty())) {
+          // The launcher knows both bounds, so it sizes the grid.
+          current_task->grid_from_args = true;
+          current_task->range_begin = stmt->begin_value;
+          current_task->range_end = stmt->end_value;
+          current_task->range_begin_arg = stmt->begin_arg_index;
+          current_task->range_end_arg = stmt->end_arg_index;
         }
       }
       if (stmt->task_type == Type::listgen) {

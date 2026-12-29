@@ -548,7 +548,12 @@ def _check_givens_nonfinite_inputs(dtype):
     zero_branch = np.array([[1, 0, -0.0]] * 2, dt)
     np.testing.assert_array_equal(values[8:10].view(uint), zero_branch.view(uint))
     one_bits = np.array(1, dt).view(uint).item()
-    assert tuple(values[10].view(uint).tolist()) in ((one_bits, 0, 0), (0, one_bits, b_bits))
+    allowed = [(one_bits, 0, 0), (0, one_bits, b_bits)]
+    if ti.lang.impl.current_cfg().arch == ti.x64:
+        # x86-64 flushes subnormal results but reads subnormal operands: b counts as nonzero
+        # and r is lost.
+        allowed.append((0, one_bits, 0))
+    assert tuple(values[10].view(uint).tolist()) in allowed
     expected = [[1, 0, np.inf], [1, 0, -np.inf], [0, 1, np.inf], [0, 1, -np.inf]]
     np.testing.assert_array_equal(values[[1, 2, 4, 5]], expected)
 

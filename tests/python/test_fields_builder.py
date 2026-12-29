@@ -1,5 +1,7 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import numpy as np
 import pytest
+from taichi._snode.fields_builder import _snode_registry
 from taichi.lang.exception import TaichiRuntimeError
 
 import taichi as ti
@@ -239,3 +241,77 @@ def test_fields_builder_numpy_dimension():
     fb.dense(ti.i, shape).place(x)
     fb.pointer(ti.j, shape).place(y)
     fb.finalize()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda])
+def test_too_many_snode_trees():
+    """The LLVM runtime holds 512 trees. One more is refused, nothing is damaged, and a freed tree makes room."""
+    limit = 512
+    prog = ti.lang.impl.get_runtime().prog
+    kept = ti.field(ti.i32, shape=4)
+    kept.from_numpy(np.arange(4, dtype=np.int32))
+
+    def build():
+        field, builder = ti.field(ti.i32), ti.FieldsBuilder()
+        builder.place(field)
+        return field, builder
+
+    made = []
+    while prog.get_snode_tree_size() < limit:
+        field, builder = build()
+        made.append((field, builder.finalize()))
+    first, last = made[0][0], made[-1][0]
+    first[None], last[None] = 11, 22
+
+    message = f"{limit} trees are live.*at most {limit}.*FieldsBuilder.*destroy"
+    refused, builder = build()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=message):
+            builder.finalize()
+    # The engine's own check leaves the root with the registry, too.
+    with pytest.raises(RuntimeError, match=message):
+        ti._lib.core.finalize_snode_tree(_snode_registry, builder.ptr, prog, False)
+    made.pop(100)[1].destroy()
+    builder.finalize()
+    refused[None] = 33
+
+    # Fields under ti.root: the first use builds their tree. A refusal is repeated by every later call.
+    late = ti.field(ti.i32, shape=2)
+    for use in (lambda: late.fill(4), ti.sync) * 2:
+        with pytest.raises(RuntimeError, match=message):
+            use()
+    made.pop(200)[1].destroy()
+    late.fill(4)
+
+    @ti.kernel
+    def total() -> ti.i32:
+        s = first[None] + last[None] + refused[None]
+        for i in kept:
+            s += kept[i]
+        for i in late:
+            s += late[i]
+        return s
+
+    assert total() == 11 + 22 + 33 + 6 + 8
+    assert prog.get_snode_tree_size() == limit
+
+    # A tree that cannot be created, here 2^52 bytes, does not use up the room of the destroyed one.
+    made.pop(300)[1].destroy()
+    for _ in range(2):
+        huge, builder = ti.field(ti.i32), ti.FieldsBuilder()
+        builder.dense(ti.ij, (2**25, 2**25)).place(huge)
+        with pytest.raises(RuntimeError) as failure:
+            builder.finalize()
+        assert "trees are live" not in str(failure.value)
+    after, builder = ti.field(ti.i32), ti.FieldsBuilder()
+    builder.dense(ti.i, 5000).place(after)
+    builder.finalize()
+    values = np.arange(5000, dtype=np.int32)
+    after.from_numpy(values)
+    np.testing.assert_array_equal(after.to_numpy(), values)
+    assert prog.get_snode_tree_size() == limit
+    assert total() == 11 + 22 + 33 + 6 + 8
+    np.testing.assert_array_equal(kept.to_numpy(), np.arange(4))
+    # Last, because no kernel runs while a refused builder is open.
+    with pytest.raises(RuntimeError, match=message):
+        build()[1].finalize()

@@ -1212,6 +1212,58 @@ i32 op_xor_i32(i32 a, i32 b) {
   return a ^ b;
 }
 
+// The sum wraps around like the atomic addition does.
+i64 op_add_i64(i64 a, i64 b) {
+  return (i64)((u64)a + (u64)b);
+}
+f64 op_add_f64(f64 a, f64 b) {
+  return a + b;
+}
+
+i64 op_min_i64(i64 a, i64 b) {
+  return std::min(a, b);
+}
+u64 op_min_u64(u64 a, u64 b) {
+  return std::min(a, b);
+}
+f64 op_min_f64(f64 a, f64 b) {
+  return std::min(a, b);
+}
+
+i64 op_max_i64(i64 a, i64 b) {
+  return std::max(a, b);
+}
+u64 op_max_u64(u64 a, u64 b) {
+  return std::max(a, b);
+}
+f64 op_max_f64(f64 a, f64 b) {
+  return std::max(a, b);
+}
+
+// Warp shuffles move 32 bits, so a 64-bit value takes one for each half.
+u64 cuda_shfl_down_sync_u64(u32 mask, u64 val, i32 delta, int width) {
+  u32 low = (u32)cuda_shfl_down_sync_i32(mask, (i32)(u32)val, delta, width);
+  u32 high =
+      (u32)cuda_shfl_down_sync_i32(mask, (i32)(u32)(val >> 32), delta, width);
+  return ((u64)high << 32) | low;
+}
+i64 cuda_shfl_down_sync_i64(u32 mask, i64 val, i32 delta, int width) {
+  return (i64)cuda_shfl_down_sync_u64(mask, (u64)val, delta, width);
+}
+f64 cuda_shfl_down_sync_f64(u32 mask, f64 val, i32 delta, int width) {
+  u64 bits;
+  std::memcpy(&bits, &val, sizeof(bits));
+  bits = cuda_shfl_down_sync_u64(mask, bits, delta, width);
+  std::memcpy(&val, &bits, sizeof(val));
+  return val;
+}
+
+// Finishes a reduction: every thread of a block calls reduce_* with its
+// partial result. The 32 threads of a full warp combine theirs, and the first
+// of them does one atomic operation on |result|. If not all 32 are active (a
+// block size that is not a multiple of 32, or a diverged warp), every active
+// thread does its own. A block of more than 32 threads does one per warp.
+
 #define DEFINE_REDUCTION(op, dtype)                                    \
   dtype warp_reduce_##op##_##dtype(uint32_t mask, dtype val) {         \
     for (int offset = 16; offset > 0; offset /= 2)                     \
@@ -1234,12 +1286,20 @@ i32 op_xor_i32(i32 a, i32 b) {
 
 DEFINE_REDUCTION(add, i32);
 DEFINE_REDUCTION(add, f32);
+DEFINE_REDUCTION(add, i64);
+DEFINE_REDUCTION(add, f64);
 
 DEFINE_REDUCTION(min, i32);
 DEFINE_REDUCTION(min, f32);
+DEFINE_REDUCTION(min, i64);
+DEFINE_REDUCTION(min, u64);
+DEFINE_REDUCTION(min, f64);
 
 DEFINE_REDUCTION(max, i32);
 DEFINE_REDUCTION(max, f32);
+DEFINE_REDUCTION(max, i64);
+DEFINE_REDUCTION(max, u64);
+DEFINE_REDUCTION(max, f64);
 
 DEFINE_REDUCTION(and, i32);
 DEFINE_REDUCTION(or, i32);
@@ -1879,7 +1939,6 @@ void stack_push(Ptr stack, size_t max_num_elements, std::size_t element_size) {
 }
 
 #include "internal_functions.h"
-#include "nw_tensor_ops.h"
 
 // TODO: make here less repetitious.
 // Original implementation is

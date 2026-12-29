@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/runtime/cpu/kernel_launcher.h"
 #include "taichi/rhi/arch.h"
 
@@ -7,7 +9,7 @@ namespace cpu {
 void KernelLauncher::launch_llvm_kernel(Handle handle,
                                         LaunchContextBuilder &ctx) {
   TI_ASSERT(handle.get_launch_id() < contexts_.size());
-  auto launcher_ctx = contexts_[handle.get_launch_id()];
+  auto &launcher_ctx = contexts_[handle.get_launch_id()];
   auto *executor = get_runtime_executor();
 
   ctx.get_context().runtime = executor->get_llvm_runtime();
@@ -74,7 +76,9 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(
   if (!compiled.get_handle()) {
     auto handle = make_handle();
     auto index = handle.get_launch_id();
-    contexts_.resize(index + 1);
+    if (index >= (int)contexts_.size()) {
+      contexts_.resize(index + 1);
+    }
 
     auto &ctx = contexts_[index];
     auto *executor = get_runtime_executor();

@@ -13,9 +13,9 @@
 namespace taichi::lang::nw {
 
 // Native tensor operations reached through NwTensorOpStmt. Each operation has
-// a fixed operand signature, a native body per element type (f32, f64) in the
-// LLVM runtime module, and a calling convention versioned by
-// kNativeAbiVersion.
+// a fixed operand signature, a native body per element type (f32, f64) in a
+// bitcode file of its own (runtime_module/runtime_nw.cpp), and a calling
+// convention versioned by kNativeAbiVersion.
 enum class TensorOp : int {
 #define PER_NW_TENSOR_OP(name) name,
 #include "taichi/inc/nw_tensor_ops.inc.h"
@@ -53,7 +53,7 @@ DataType op_element_type(TensorOp op, const std::vector<DataType> &inputs);
 std::vector<int> native_static_args(TensorOp op,
                                     const std::vector<DataType> &inputs);
 
-// Runtime-module symbol of the native body: nw_<op>_<f32|f64>.
+// Symbol of the native body: nw_<op>_<f32|f64>.
 std::string native_symbol(TensorOp op, DataType element_type);
 
 // Whether the body is outlined (kept as a call) on |arch| when the policy is
@@ -61,8 +61,8 @@ std::string native_symbol(TensorOp op, DataType element_type);
 // on legs 0 and 2 (tensor4_mode2), the compensated
 // summation steps, and the bounded symmetric eigenvalues and least squares;
 // true on every backend except CUDA for the Mandel transform and its
-// accumulating form, the triangular solve and the Cholesky factorization and
-// solve; false for those on CUDA, for the LU factorizations and solves on
+// accumulating form, the triangular solve, the Cholesky factorization and
+// solve and the generated operations whose row says so; false for those on CUDA, for the LU factorizations and solves on
 // every backend, and for the ABI probes.
 bool native_outline_by_default(TensorOp op, Arch arch);
 
@@ -75,6 +75,10 @@ bool native_outlined(TensorOp op, InlinePolicy policy, Arch arch);
 // offline-cache key of every kernel that uses a native tensor operation, so a
 // change of any of them invalidates those kernels.
 std::string native_identity();
+
+// SHA-256 of the native body source of this build. The bitcode file with the
+// bodies holds the same value (runtime_module/runtime_nw.cpp).
+const char *native_body_sha256();
 
 // Replaces native_identity() for the rest of the process; an empty string
 // restores the build identity. Only for tests that check that the identity

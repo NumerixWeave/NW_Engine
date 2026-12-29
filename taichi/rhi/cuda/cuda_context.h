@@ -32,6 +32,8 @@ class CUDAContext {
   int max_shared_memory_bytes_;
   bool debug_;
   bool ptx_cache_enabled_;
+  bool loop_unroll_;
+  bool slp_vectorize_;
   bool supports_mem_pool_;
   void *stream_;
 
@@ -90,6 +92,24 @@ class CUDAContext {
 
   bool ptx_cache_enabled() const {
     return ptx_cache_enabled_;
+  }
+
+  // Loop unrolling and SLP vectorisation in the CUDA optimisation pipeline:
+  // on by default, overridden by TI_NW_CUDA_LOOP_UNROLL and TI_NW_CUDA_SLP.
+  bool loop_unroll() const {
+    return loop_unroll_;
+  }
+
+  bool slp_vectorize() const {
+    return slp_vectorize_;
+  }
+
+  // The resolved pipeline switches as one string, such as "unroll=1,slp=1".
+  // It enters every cache key that the emitted target enters, so code built
+  // under one setting is never reused under another.
+  std::string pipeline_key() const {
+    return std::string("unroll=") + (loop_unroll_ ? "1" : "0") +
+           ",slp=" + (slp_vectorize_ ? "1" : "0");
   }
 
   bool supports_mem_pool() const {

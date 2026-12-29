@@ -3,6 +3,7 @@
 #include "taichi/compilation_manager/kernel_compilation_manager.h"
 
 #include <algorithm>
+#include <system_error>
 
 #if defined(TI_WITH_CUDA)
 #include "taichi/codegen/llvm/compiled_kernel_data.h"
@@ -124,7 +125,21 @@ void KernelCompilationManager::dump() {
     return;
   }
 
-  taichi::create_directories(config_.offline_cache_path);
+  // The cache is optional: a failure to use it must not reach the caller, which
+  // is finalizing the program. The entries are released all the same.
+  auto discard = [&] {
+    ptx_rewrites_.clear();
+    caching_kernels_.clear();
+  };
+  const auto pending = count + ptx_rewrites_.size();
+  std::error_code ec;
+  std::filesystem::create_directories(config_.offline_cache_path, ec);
+  if (ec) {
+    TI_WARN("Could not create {}: {}. {} compiled kernels were not written.",
+            config_.offline_cache_path, ec.message(), pending);
+    discard();
+    return;
+  }
   auto filepath = join_path(config_.offline_cache_path, kMetadataFilename);
   auto lock_path = join_path(config_.offline_cache_path, kMetadataLockName);
 
@@ -133,9 +148,8 @@ void KernelCompilationManager::dump() {
   lock_profiler.stop();
   if (!lock) {
     TI_WARN("Could not lock {}: {}. {} compiled kernels were not written.",
-            lock_path, lock.failure_message(), count + ptx_rewrites_.size());
-    ptx_rewrites_.clear();
-    caching_kernels_.clear();  // Ignore the caching kernels
+            lock_path, lock.failure_message(), pending);
+    discard();
     return;
   }
 
@@ -150,7 +164,15 @@ void KernelCompilationManager::dump() {
   // so the file written below lists only kernels compiled by this build.
   {
     TI_PROFILER("kcm_dump_load_metadata");
-    offline_cache::load_metadata_with_checking(data, filepath);
+    // An index that exists but cannot be read may list entries of other
+    // processes. Replacing it would drop them.
+    if (offline_cache::load_metadata_with_checking(data, filepath) ==
+        offline_cache::LoadMetadataError::kUnavailable) {
+      TI_WARN("Could not read {}. {} compiled kernels were not written.",
+              filepath, pending);
+      discard();
+      return;
+    }
   }
   // Update the cached data
   for (const auto *e : updated_data_) {
@@ -228,8 +250,7 @@ void KernelCompilationManager::dump() {
     publish(*kernel);
   }
 #endif
-  ptx_rewrites_.clear();
-  caching_kernels_.clear();
+  discard();
   {
     TI_PROFILER("kcm_dump_write_metadata");
     if (!kernels.empty() &&

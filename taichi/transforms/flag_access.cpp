@@ -1,4 +1,8 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/ir.h"
+#include "taichi/ir/analysis.h"
+#include "taichi/ir/snode.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/visitors.h"
@@ -55,20 +59,21 @@ class FlagAccess : public IRVisitor {
   }
 
   void visit(GlobalStoreStmt *stmt) override {
-    if (stmt->dest->is<GlobalPtrStmt>()) {
-      stmt->dest->as<GlobalPtrStmt>()->activate = true;
-    }
-    if (stmt->dest->is<MatrixPtrStmt>()) {
-      if (stmt->dest->as<MatrixPtrStmt>()->is_unlowered_global_ptr()) {
-        stmt->dest->as<MatrixPtrStmt>()->origin->as<GlobalPtrStmt>()->activate =
-            true;
-      }
-    }
+    flag_written(stmt->dest);
   }
 
   void visit(AtomicOpStmt *stmt) override {
-    if (stmt->dest->is<GlobalPtrStmt>()) {
-      stmt->dest->as<GlobalPtrStmt>()->activate = true;
+    flag_written(stmt->dest);
+  }
+
+ private:
+  static void flag_written(Stmt *dest) {
+    // Writing one component activates the cell of the matrix.
+    if (auto *component = dest->cast<MatrixPtrStmt>()) {
+      dest = component->origin;
+    }
+    if (auto *global_ptr = dest->cast<GlobalPtrStmt>()) {
+      global_ptr->activate = true;
     }
   }
 };
@@ -80,6 +85,9 @@ class FlagAccess : public IRVisitor {
 // Here although we are writing to x[i], but i will only loop over active
 // elements of x. So we don't need one more activation. Note the indices of x
 // accesses must be loop indices for this optimization to be correct.
+// A loop that deactivates cells, itself or in a called function, can visit a
+// cell that is no longer active, so accesses to places below a deactivated
+// SNode keep their activation.
 
 class WeakenAccess : public BasicStmtVisitor {
  public:
@@ -101,14 +109,20 @@ class WeakenAccess : public BasicStmtVisitor {
 
   void visit(StructForStmt *stmt) override {
     current_struct_for_ = stmt;
+    deactivated_ = irpass::analysis::gather_deactivations_with_calls(stmt);
     stmt->body->accept(this);
     current_struct_for_ = nullptr;
+    deactivated_.clear();
   }
 
   void visit(OffloadedStmt *stmt) override {
     current_offload_ = stmt;
-    if (stmt->body)
+    if (stmt->body) {
+      deactivated_ =
+          irpass::analysis::gather_deactivations_with_calls(stmt->body.get());
       stmt->body->accept(this);
+      deactivated_.clear();
+    }
     current_offload_ = nullptr;
   }
 
@@ -123,6 +137,15 @@ class WeakenAccess : public BasicStmtVisitor {
 
   static bool share_sparsity(SNode *a, SNode *b) {
     return least_sparse_ancestor(a) == least_sparse_ancestor(b);
+  }
+
+  bool below_deactivated(SNode *snode) const {
+    for (; snode != nullptr; snode = snode->parent) {
+      if (deactivated_.count(snode) > 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void visit(GlobalPtrStmt *stmt) override {
@@ -140,7 +163,8 @@ class WeakenAccess : public BasicStmtVisitor {
           loop_snode = current_offload_->snode;
         }
         TI_ASSERT(loop_snode);
-        if (!share_sparsity(stmt->snode, loop_snode)) {
+        if (!share_sparsity(stmt->snode, loop_snode) ||
+            below_deactivated(stmt->snode)) {
           same_as_loop_snode = false;
         }
         if (stmt->indices.size() == loop_snode->num_active_indices)
@@ -164,6 +188,8 @@ class WeakenAccess : public BasicStmtVisitor {
  private:
   OffloadedStmt *current_offload_;
   StructForStmt *current_struct_for_;
+  // The SNodes that the current loop deactivates.
+  std::unordered_set<SNode *> deactivated_;
 };
 
 namespace irpass {

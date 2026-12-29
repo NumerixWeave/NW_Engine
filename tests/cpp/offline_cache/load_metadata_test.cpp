@@ -257,6 +257,107 @@ struct KernelMetadataBase {
   TI_IO_DEF(kernel_key, size, created_at, last_used_at);
 };
 
+using TestMetadata = offline_cache::Metadata<KernelMetadataBase>;
+
+namespace offline_cache {
+
+template <>
+struct CacheCleanerUtils<TestMetadata> {
+  static bool save_debugging_metadata(const CacheCleanerConfig &,
+                                      const std::string &,
+                                      const TestMetadata &) {
+    return true;
+  }
+
+  static std::vector<std::string> get_cache_files(
+      const CacheCleanerConfig &,
+      const KernelMetadataBase &kernel) {
+    return {kernel.kernel_key + ".tic"};
+  }
+
+  static void remove_other_files(const CacheCleanerConfig &) {
+  }
+
+  static bool is_valid_cache_file(const CacheCleanerConfig &,
+                                  const std::string &name) {
+    return filename_extension(name) == kTiCacheFilenameExt;
+  }
+};
+
+}  // namespace offline_cache
+
+// A symlink to itself cannot be opened by any user, including root.
+TEST(OfflineCache, UnreadableMetadata) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fmt::format("{}-cache", std::tmpnam(nullptr));
+  ASSERT_TRUE(fs::create_directory(dir));
+  auto cleanup = make_cleanup([&] { fs::remove_all(dir); });
+  const auto index = dir / "ticache.tcb";
+  const auto kernel = dir / "kernel.tic";
+  std::error_code ec;
+  fs::create_symlink(index, index, ec);
+  if (ec)
+    GTEST_SKIP() << "symlinks are not available: " << ec.message();
+  std::ofstream(kernel) << "kernel";
+
+  TestMetadata data;
+  data.size = 7;
+  EXPECT_EQ(oc::load_metadata_with_checking(data, index.string()),
+            oc::LoadMetadataError::kUnavailable);
+  EXPECT_EQ(data.size, 7);
+
+  oc::CacheCleanerConfig config;
+  config.path = dir.string();
+  config.policy = oc::LRU;
+  config.max_size = 1;
+  config.cleaning_factor = 1.0;
+  config.metadata_filename = "ticache.tcb";
+  config.metadata_lock_name = "ticache.lock";
+  oc::CacheCleaner<TestMetadata>::run(config);
+  EXPECT_TRUE(fs::is_symlink(index));
+  EXPECT_TRUE(fs::exists(kernel));
+
+  // A directory is not a damaged index either. Depending on the system and on
+  // its size, it fails to open, to fit into memory or to be read.
+  fs::remove(index);
+  fs::create_directory(index);
+  for (int entries : {0, 64}) {
+    for (int i = 0; i < entries; ++i)
+      std::ofstream(index / fmt::format("a-file-in-the-directory-{}", i));
+    EXPECT_EQ(oc::load_metadata_with_checking(data, index.string()),
+              oc::LoadMetadataError::kUnavailable);
+    oc::CacheCleaner<TestMetadata>::run(config);
+    EXPECT_TRUE(fs::is_directory(index));
+    EXPECT_TRUE(fs::exists(kernel));
+  }
+  fs::remove_all(index);
+
+  // A damaged index stays too if the files beside it cannot be listed.
+  std::ofstream(index) << "damaged";
+  fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec);
+  fs::directory_iterator(dir, ec);
+  const bool unlistable = bool(ec);  // false for root
+  EXPECT_NO_THROW(oc::CacheCleaner<TestMetadata>::run(config));
+  fs::permissions(dir, fs::perms::owner_all);
+  if (unlistable) {
+    EXPECT_TRUE(fs::exists(index));
+    EXPECT_TRUE(fs::exists(kernel));
+  }
+
+  // A damaged index is readable, and the same call removes the cache.
+  std::ofstream(index) << "damaged";
+  std::ofstream(kernel) << "kernel";
+  oc::CacheCleaner<TestMetadata>::run(config);
+  EXPECT_FALSE(fs::exists(index));
+  EXPECT_FALSE(fs::exists(kernel));
+
+  // A cache directory that cannot be examined is skipped without a throw.
+  const auto loop = dir / "loop";
+  fs::create_symlink(loop, loop);
+  config.path = loop.string();
+  EXPECT_NO_THROW(oc::CacheCleaner<TestMetadata>::run(config));
+}
+
 TEST(OfflineCache, LoadMetadata) {
   using ForkLayout = oc::Metadata<KernelMetadataBase>;
   using TaichiLayout = TaichiLayoutMetadata<KernelMetadataBase>;

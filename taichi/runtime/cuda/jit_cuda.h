@@ -3,6 +3,9 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "llvm/ADT/StringRef.h"
@@ -44,17 +47,29 @@ class OffloadedTask;
 class JITModuleCUDA : public JITModule {
  private:
   void *module_;
+  // Handles of the functions looked up so far. |module_| is never unloaded, so
+  // a handle stays valid as long as this object. Host threads can call into
+  // the runtime module at the same time, hence the mutex.
+  std::mutex functions_mutex_;
+  std::unordered_map<std::string, void *> functions_;
 
  public:
   explicit JITModuleCUDA(void *module) : module_(module) {
   }
 
   void *lookup_function(const std::string &name) override {
-    // Recorded on every launch: each launch looks its task functions up.
-    TI_PROFILER("cuda_module_get_function");
     // TODO: figure out why using the guard leads to wrong tests results
     // auto context_guard = CUDAContext::get_instance().get_guard();
+    // Also for a kept handle: callers rely on the context being current after
+    // the lookup.
     CUDAContext::get_instance().make_current();
+    std::lock_guard<std::mutex> functions_guard(functions_mutex_);
+    if (auto it = functions_.find(name); it != functions_.end()) {
+      return it->second;
+    }
+    // Recorded once per function: later launches use the kept handle. The check
+    // of a module loaded from cached PTX asks the driver outside this scope.
+    TI_PROFILER("cuda_module_get_function");
     void *func = nullptr;
     auto t = Time::get_time();
     auto err = CUDADriver::get_instance().module_get_function.call_with_warning(
@@ -65,6 +80,8 @@ class JITModuleCUDA : public JITModule {
     t = Time::get_time() - t;
     TI_TRACE("CUDA module_get_function {} costs {} ms", name, t * 1000);
     TI_ASSERT(func != nullptr);
+    // Reached only on success, so a failed lookup is tried again.
+    functions_.emplace(name, func);
     return func;
   }
 
