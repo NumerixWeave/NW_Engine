@@ -416,6 +416,7 @@ void export_lang(py::module &m) {
       .def("field_tree_generation", &Program::field_tree_generation)
       .def("nw_field_view", &Program::nw_field_view)
       .def("get_snode_tree_size", &Program::get_snode_tree_size)
+      .def("check_snode_tree_limit", &Program::check_snode_tree_limit)
       .def("get_snode_root", &Program::get_snode_root,
            py::return_value_policy::reference)
       .def(
@@ -944,10 +945,58 @@ void export_lang(py::module &m) {
     return "";
   });
 
+  // Switches of the CUDA optimisation pipeline this process uses, such as
+  // "unroll=1,slp=1", or "" when it has not created a CUDA context. It never
+  // creates one.
+  m.def("nw_cuda_pipeline", []() -> std::string {
+#if defined(TI_WITH_CUDA)
+    if (auto *context = CUDAContext::get_instance_if_created()) {
+      return context->pipeline_key();
+    }
+#endif
+    return "";
+  });
+
   m.def("nw_cuda_stream", []() -> py::object {
 #if defined(TI_WITH_CUDA)
     if (auto *context = CUDAContext::get_instance_if_created()) {
       return py::int_(reinterpret_cast<std::uintptr_t>(context->get_stream()));
+    }
+#endif
+    return py::none();
+  });
+
+  m.def("nw_cuda_device", []() -> py::object {
+#if defined(TI_WITH_CUDA)
+    if (auto *context = CUDAContext::get_instance_if_created()) {
+      auto &driver = CUDADriver::get_instance_without_context();
+      unsigned char uuid[16];
+      char pci_bus_id[32];
+      int major, minor, version;
+      driver.device_get_uuid(uuid, 0);
+      driver.device_get_pci_bus_id(pci_bus_id, sizeof(pci_bus_id), 0);
+      driver.device_get_attribute(
+          &major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, nullptr);
+      driver.device_get_attribute(
+          &minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, nullptr);
+      driver.driver_get_version(&version);
+
+      std::string id = "GPU-";
+      for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10)
+          id += '-';
+        id += fmt::format("{:02x}", uuid[i]);
+      }
+      py::dict device;
+      device["ordinal"] = 0;
+      device["uuid"] = id;
+      device["pci_bus_id"] = std::string(pci_bus_id);
+      device["name"] = context->get_device_name();
+      device["compute_capability"] = py::make_tuple(major, minor);
+      device["driver_version"] = version;
+      device["context"] =
+          reinterpret_cast<std::uintptr_t>(context->get_context());
+      return device;
     }
 #endif
     return py::none();
@@ -1363,6 +1412,8 @@ void export_lang(py::module &m) {
       "finalize_snode_tree",
       [](SNodeRegistry *registry, const SNode *root, Program *program,
          bool compile_only) -> SNodeTree * {
+        // Before the registry gives up the root, so the caller can retry.
+        program->check_snode_tree_limit();
         return program->add_snode_tree(registry->finalize(root), compile_only);
       },
       py::return_value_policy::reference);
@@ -1429,7 +1480,30 @@ void export_lang(py::module &m) {
                float##TYPE>)                                                 \
       .def("mat_vec_mul",                                                    \
            &EigenSparseMatrix<STORAGE##TYPE##EigenMatrix>::mat_vec_mul<      \
-               Eigen::VectorX##VTYPE>);
+               Eigen::VectorX##VTYPE>)                                       \
+      .def(                                                                  \
+          "set_value_map",                                                   \
+          [](EigenSparseMatrix<STORAGE##TYPE##EigenMatrix> &sm,              \
+             py::array_t<int32, py::array::c_style> offsets) {               \
+            if (offsets.ndim() != 1) {                                       \
+              throw py::value_error("offsets must be one-dimensional");      \
+            }                                                                \
+            sm.set_value_map(offsets.data(), offsets.size());                \
+          },                                                                 \
+          py::arg("offsets").noconvert())                                    \
+      .def(                                                                  \
+          "scatter_host_values",                                             \
+          [](EigenSparseMatrix<STORAGE##TYPE##EigenMatrix> &sm,              \
+             py::array_t<float##TYPE, py::array::c_style> values) {          \
+            if (values.ndim() != 1) {                                        \
+              throw py::value_error("values must be one-dimensional");       \
+            }                                                                \
+            sm.scatter_host_values(values.data(), values.size());            \
+          },                                                                 \
+          py::arg("values").noconvert())                                     \
+      .def("scatter_values",                                                 \
+           &EigenSparseMatrix<STORAGE##TYPE##EigenMatrix>::scatter_values,   \
+           py::arg("prog"), py::arg("values"));
 
   MAKE_SPARSE_MATRIX(32, ColMajor, f);
   MAKE_SPARSE_MATRIX(32, RowMajor, f);
@@ -1616,6 +1690,16 @@ void export_lang(py::module &m) {
            mesh::ConvType conv_type, SNode *snode) {
           mesh_ptr.ptr->index_mapping.insert(
               std::make_pair(std::make_pair(element_type, conv_type), snode));
+        });
+
+  m.def("set_attribute_name",
+        [](mesh::MeshPtr &mesh_ptr, SNode *snode, const std::string &name) {
+          mesh_ptr.ptr->attribute_names[snode] = name;
+        });
+
+  m.def("set_fixed_relation_size",
+        [](mesh::MeshPtr &mesh_ptr, mesh::MeshRelationType type, int size) {
+          mesh_ptr.ptr->set_fixed_relation_size(type, size);
         });
 
   m.def("set_relation_fixed",

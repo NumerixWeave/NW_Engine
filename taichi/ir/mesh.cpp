@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/mesh.h"
 
 namespace taichi::lang {
@@ -53,6 +55,26 @@ MeshRelationType relation_by_orders(int from_order, int to_order) {
 MeshRelationType inverse_relation(MeshRelationType rel) {
   return relation_by_orders(to_end_element_order(rel),
                             from_end_element_order(rel));
+}
+
+int simplex_relation_size(MeshRelationType rel) {
+  return rel == MeshRelationType::CE ? 6 : from_end_element_order(rel) + 1;
+}
+
+int Mesh::fixed_relation_size(MeshRelationType type) const {
+  auto rel = relations.find(type);
+  TI_ASSERT(rel != relations.end() && rel->second.fixed);
+  return rel->second.size > 0 ? rel->second.size : simplex_relation_size(type);
+}
+
+void Mesh::set_fixed_relation_size(MeshRelationType type, int size) {
+  auto rel = relations.find(type);
+  TI_ERROR_IF(rel == relations.end() || !rel->second.fixed,
+              "The mesh has no fixed relation {}.", relation_type_name(type));
+  TI_ERROR_IF(size <= 0, "Relation {} cannot have {} entries per element.",
+              relation_type_name(type), size);
+  // The simplex size stays 0, so that such a mesh keeps its offline cache key.
+  rel->second.size = size == simplex_relation_size(type) ? 0 : size;
 }
 
 }  // namespace mesh

@@ -8,6 +8,7 @@
 
 #include "llvm/Transforms/Utils/Cloning.h"
 
+#include <algorithm>
 #include <optional>
 
 namespace taichi::lang {
@@ -21,10 +22,53 @@ bool KernelLauncher::on_cuda_device(void *ptr) {
   return ret_code == CUDA_SUCCESS && attr_val == CU_MEMORYTYPE_DEVICE;
 }
 
+KernelLauncher::~KernelLauncher() {
+  if (launch_buffer_ == nullptr) {
+    return;
+  }
+  // The driver may already be shut down at process exit. A destructor must not
+  // throw, so every call here returns its error code.
+  auto *context = CUDAContext::get_instance_if_created();
+  if (context == nullptr) {
+    return;
+  }
+  auto &driver = CUDADriver::get_instance_without_context();
+  void *caller_context = nullptr;
+  if (driver.context_get_current.call(&caller_context) != CUDA_SUCCESS ||
+      driver.context_set_current.call(context->get_context()) !=
+          CUDA_SUCCESS) {
+    return;
+  }
+  // The whole context, because the owner of the launch stream may already have
+  // destroyed it.
+  driver.context_synchronize.call();
+  driver.mem_free.call(launch_buffer_);
+  driver.context_set_current.call(caller_context);
+}
+
+char *KernelLauncher::get_launch_buffer(std::size_t size) {
+  if (size > launch_buffer_size_) {
+    auto &driver = CUDADriver::get_instance();
+    if (launch_buffer_ != nullptr) {
+      // Tasks in flight on any stream may still read the old buffer.
+      driver.context_synchronize();
+      driver.mem_free(launch_buffer_);
+      launch_buffer_ = nullptr;
+    }
+    const std::size_t new_size =
+        std::max({size, 2 * launch_buffer_size_, std::size_t(4096)});
+    launch_buffer_size_ = 0;
+    driver.malloc((void **)&launch_buffer_, new_size);
+    launch_buffer_size_ = new_size;
+  }
+  return launch_buffer_;
+}
+
 void KernelLauncher::launch_llvm_kernel(Handle handle,
                                         LaunchContextBuilder &ctx) {
+  std::lock_guard<std::mutex> launch_guard(launch_mutex_);
   TI_ASSERT(handle.get_launch_id() < contexts_.size());
-  auto launcher_ctx = contexts_[handle.get_launch_id()];
+  auto &launcher_ctx = contexts_[handle.get_launch_id()];
   auto *executor = get_runtime_executor();
   auto *cuda_module = launcher_ctx.jit_module;
   const auto &parameters = launcher_ctx.parameters;
@@ -54,10 +98,11 @@ void KernelLauncher::launch_llvm_kernel(Handle handle,
                      hashing::Hasher<std::vector<int>>>
       device_ptrs;
 
-  char *device_result_buffer{nullptr};
-  CUDADriver::get_instance().malloc_async(
-      (void **)&device_result_buffer,
-      std::max(ctx.result_buffer_size, sizeof(uint64)), nullptr);
+  // The results come first, then the arguments at a multiple of 256 bytes.
+  const std::size_t arg_buffer_offset =
+      (std::max(ctx.result_buffer_size, sizeof(uint64)) + 255) / 256 * 256;
+  char *device_result_buffer =
+      get_launch_buffer(arg_buffer_offset + ctx.arg_buffer_size);
   ctx.get_context().runtime = executor->get_llvm_runtime();
 
   for (int i = 0; i < (int)parameters.size(); i++) {
@@ -155,10 +200,27 @@ void KernelLauncher::launch_llvm_kernel(Handle handle,
   if (ctx.result_buffer_size > 0) {
     ctx.get_context().result_buffer = (uint64 *)device_result_buffer;
   }
-  char *device_arg_buffer = nullptr;
+  // The grid of each task. Bounds are read from the host's argument buffer, so
+  // this must come before the context is pointed at the device's copy below.
+  std::vector<int> grid_dims;
+  grid_dims.reserve(offloaded_tasks.size());
+  for (const auto &task : offloaded_tasks) {
+    int grid_dim = task.grid_dim;
+    if (task.grid_from_args) {
+      const int32 begin = task.range_begin_arg.empty()
+                              ? task.range_begin
+                              : ctx.get_struct_arg<int32>(task.range_begin_arg);
+      const int32 end = task.range_end_arg.empty()
+                            ? task.range_end
+                            : ctx.get_struct_arg<int32>(task.range_end_arg);
+      grid_dim = OffloadedTask::get_range_for_grid_dim(
+          task.grid_dim, task.block_dim, begin, end);
+    }
+    grid_dims.push_back(grid_dim);
+  }
+  char *host_arg_buffer = ctx.get_context().arg_buffer;
   if (ctx.arg_buffer_size > 0) {
-    CUDADriver::get_instance().malloc_async((void **)&device_arg_buffer,
-                                            ctx.arg_buffer_size, nullptr);
+    char *device_arg_buffer = device_result_buffer + arg_buffer_offset;
     CUDADriver::get_instance().memcpy_host_to_device_async(
         device_arg_buffer, ctx.get_context().arg_buffer, ctx.arg_buffer_size,
         nullptr);
@@ -167,29 +229,31 @@ void KernelLauncher::launch_llvm_kernel(Handle handle,
 
   {
     // The task launches of the first launch of this kernel in this program.
-    // Inside it, cuda_module_get_function is the function lookups; the rest
-    // is the launch calls (asynchronous: no GPU execution time).
+    // Inside it, cuda_module_get_function is the lookups of the functions
+    // that registering the kernel did not look up; the rest is the launch
+    // calls (asynchronous: no GPU execution time).
     std::optional<taichi::ScopedProfiler> first_launch_profiler;
     if (!launcher_ctx.launched) {
       first_launch_profiler.emplace("cuda_first_launch_tasks");
     }
-    for (auto task : offloaded_tasks) {
-      TI_TRACE("Launching kernel {}<<<{}, {}>>>", task.name, task.grid_dim,
+    for (std::size_t i = 0; i < offloaded_tasks.size(); i++) {
+      const auto &task = offloaded_tasks[i];
+      TI_TRACE("Launching kernel {}<<<{}, {}>>>", task.name, grid_dims[i],
                task.block_dim);
-      cuda_module->launch(task.name, task.grid_dim, task.block_dim, 0,
+      cuda_module->launch(task.name, grid_dims[i], task.block_dim, 0,
                           {&ctx.get_context()}, {});
     }
   }
-  contexts_[handle.get_launch_id()].launched = true;
-  if (ctx.arg_buffer_size > 0) {
-    CUDADriver::get_instance().mem_free_async(device_arg_buffer, nullptr);
-  }
+  launcher_ctx.launched = true;
+  // Each launch took its own copy of the context. The next launch uses the
+  // device buffers, so |ctx| goes back to the host's, which it owns.
+  ctx.get_context().arg_buffer = host_arg_buffer;
+  ctx.get_context().result_buffer = (uint64 *)host_result_buffer;
   if (ctx.result_buffer_size > 0) {
     CUDADriver::get_instance().memcpy_device_to_host_async(
         host_result_buffer, device_result_buffer, ctx.result_buffer_size,
         nullptr);
   }
-  CUDADriver::get_instance().mem_free_async(device_result_buffer, nullptr);
   // copy data back to host
   if (transfers.size() > 0) {
     CUDADriver::get_instance().stream_synchronize(nullptr);
@@ -213,7 +277,9 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(
     TI_PROFILER("cuda_register_llvm_kernel");
     auto handle = make_handle();
     auto index = handle.get_launch_id();
-    contexts_.resize(index + 1);
+    if (index >= (int)contexts_.size()) {
+      contexts_.resize(index + 1);
+    }
 
     auto &ctx = contexts_[index];
     auto *executor = get_runtime_executor();

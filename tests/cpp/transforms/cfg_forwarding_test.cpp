@@ -12,12 +12,15 @@
 
 #include "gtest/gtest.h"
 
+#include "taichi/ir/analysis.h"
 #include "taichi/ir/cfg_use_index.h"
 #include "taichi/ir/ir_builder.h"
 #include "taichi/ir/snode.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/program/compile_config.h"
+#include "taichi/program/function.h"
+#include "taichi/program/program.h"
 
 namespace taichi::lang {
 
@@ -33,6 +36,7 @@ class CfgForwardingTest : public ::testing::Test {
     for (SNode *field : {&x, &y, &z}) {
       field->dt = PrimitiveType::i32;
       field->parent = &cells;
+      field->num_active_indices = 1;
     }
   }
 
@@ -373,6 +377,168 @@ TEST_F(CfgForwardingTest, IntraNodeDefinitionChecksStoresAfterIt) {
   Stmt *value = value_stored_to_y();
   ASSERT_NE(value, nullptr);
   EXPECT_TRUE(value->is<GlobalLoadStmt>());
+}
+
+// Accesses to other components of a matrix do not block an optimisation.
+class CfgMatrixTest : public CfgForwardingTest {
+ protected:
+  // x as a field of vectors with two components.
+  Stmt *whole(Stmt *index) {
+    auto *ptr = builder.create_global_ptr(&x, {index});
+    ptr->ret_type = TypeFactory::create_tensor_type({2}, PrimitiveType::i32);
+    ptr->ret_type.set_is_pointer(true);
+    return ptr;
+  }
+
+  Stmt *component(Stmt *origin, int i) {
+    return builder.insert(
+        std::make_unique<MatrixPtrStmt>(origin, builder.get_int32(i)));
+  }
+
+  // The builder makes accesses only to a GlobalPtrStmt or an ExternalPtrStmt.
+  void store_through(Stmt *ptr, Stmt *value) {
+    builder.insert(std::make_unique<GlobalStoreStmt>(ptr, value));
+  }
+
+  Stmt *load_through(Stmt *ptr) {
+    return builder.insert(std::make_unique<GlobalLoadStmt>(ptr));
+  }
+};
+
+TEST_F(CfgMatrixTest, ForwardsAcrossStoreToOtherComponent) {
+  auto *value = arg(1);
+  auto *origin = whole(arg(0));
+  auto *first = component(origin, 0);
+  auto *second = component(origin, 1);
+  store_through(first, value);
+  store_through(second, arg(2));
+  store(&y, builder.get_int32(0), load_through(first));
+  optimize();
+  EXPECT_EQ(value_stored_to_y(), value);
+}
+
+TEST_F(CfgMatrixTest, KeepsLoadAfterStoreToSameComponentOfOtherElement) {
+  auto *value = arg(1);
+  auto *first = component(whole(arg(0)), 0);
+  auto *other = component(whole(arg(3)), 0);
+  store_through(first, value);
+  store_through(other, arg(2));
+  store(&y, builder.get_int32(0), load_through(first));
+  optimize();
+  EXPECT_TRUE(value_stored_to_y()->is<GlobalLoadStmt>());
+}
+
+TEST_F(CfgMatrixTest, RemovesComponentStoreBeforeWholeStore) {
+  auto *origin = whole(arg(0));
+  store_through(component(origin, 0), arg(1));
+  auto *vector = builder.create_matrix_init({arg(2), arg(3)});
+  vector->ret_type = origin->ret_type.ptr_removed();
+  store_through(origin, vector);
+  optimize();
+  int stores = 0;
+  for (auto &stmt : ir->as<Block>()->statements) {
+    stores += stmt->is<GlobalStoreStmt>();
+  }
+  EXPECT_EQ(stores, 1);
+}
+
+// a = [arg, arg]; if (c) { z[0] = 1 }; a = a + a; y[0] = a[0], where the
+// address of a[0] is formed before the branch.
+TEST_F(CfgMatrixTest, KeepsStoreOfALocalMatrixReadThroughAnEarlierAddress) {
+  auto type = TypeFactory::create_tensor_type({2}, PrimitiveType::i32);
+  auto *a = builder.insert(std::make_unique<AllocaStmt>(type));
+  auto *element = component(a, 0);
+  auto *vector = builder.create_matrix_init({arg(1), arg(2)});
+  vector->ret_type = type;
+  builder.insert(std::make_unique<LocalStoreStmt>(a, vector));
+  node_boundary(arg(3));
+  auto *before = builder.insert(std::make_unique<LocalLoadStmt>(a));
+  auto *sum = builder.create_add(before, before);
+  builder.insert(std::make_unique<LocalStoreStmt>(a, sum));
+  store(&y, builder.get_int32(0),
+        builder.insert(std::make_unique<LocalLoadStmt>(element)));
+  optimize();
+  int stores_of_the_sum = 0;
+  for (auto &stmt : ir->as<Block>()->statements) {
+    auto *local_store = stmt->cast<LocalStoreStmt>();
+    stores_of_the_sum += local_store && local_store->val->is<BinaryOpStmt>();
+  }
+  EXPECT_EQ(stores_of_the_sum, 1);
+}
+
+// x[0] = 1; y[0] = f(); if (c) { z[0] = 1 }; x[0] = 2, where f returns x[0]
+// or, for the other function, nothing that depends on x.
+TEST_F(CfgForwardingTest, FunctionReadsStoreOverwrittenInLaterNode) {
+  Program program;
+  program.materialize_runtime();
+  for (bool reads_x : {true, false}) {
+    auto *func = program.create_function(
+        FunctionKey("read", /*func_id=*/0, /*instance_id=*/reads_x));
+    builder.create_return(load(reads_x ? &x : &z, builder.get_int32(0)));
+    func->insert_ret(PrimitiveType::i32);
+    func->set_function_body(builder.extract_ir());
+    func->finalize_params();
+    func->finalize_rets();
+
+    store(&x, builder.get_int32(0), builder.get_int32(1));
+    builder.create_func_call(func, {});
+    node_boundary(arg(0));
+    store(&x, builder.get_int32(0), builder.get_int32(2));
+    ir = builder.extract_ir();
+    irpass::analysis::gather_func_store_dests(ir.get());
+    irpass::type_check(ir.get(), CompileConfig());
+    irpass::cfg_optimization(ir.get(), /*after_lower_access=*/false,
+                             /*autodiff_enabled=*/false,
+                             /*real_matrix_enabled=*/false);
+    EXPECT_EQ(stores_to(&x).size(), reads_x ? 2 : 1);
+  }
+}
+
+// A local vector is stored, passed to a function by reference as a whole or by
+// one component, and overwritten in a later node. The function may read it.
+TEST_F(CfgForwardingTest, FunctionReadsArgumentByReference) {
+  Program program;
+  program.materialize_runtime();
+  for (bool whole : {true, false}) {
+    auto *func = program.create_function(
+        FunctionKey("read", /*func_id=*/0, /*instance_id=*/whole));
+    builder.create_return(builder.get_int32(0));
+    func->insert_ret(PrimitiveType::i32);
+    func->set_function_body(builder.extract_ir());
+    func->finalize_params();
+    func->finalize_rets();
+
+    auto type = TypeFactory::create_tensor_type({2}, PrimitiveType::i32);
+    auto vector = [&](int i, int j) {
+      auto *init =
+          builder.create_matrix_init({builder.get_int32(i), arg(j)});
+      init->ret_type = type;
+      return init;
+    };
+    auto *variable = builder.create_local_var(type);
+    builder.create_local_store(variable, vector(1, 1));
+    Stmt *passed = variable;
+    if (!whole) {
+      passed = builder.insert(
+          std::make_unique<MatrixPtrStmt>(variable, builder.get_int32(1)));
+    }
+    auto *reference = builder.insert(std::make_unique<ReferenceStmt>(passed));
+    builder.create_func_call(func, {reference});
+    node_boundary(arg(0));
+    builder.create_local_store(variable, vector(2, 2));
+    ir = builder.extract_ir();
+    irpass::analysis::gather_func_store_dests(ir.get());
+    irpass::type_check(ir.get(), CompileConfig());
+    irpass::cfg_optimization(ir.get(), /*after_lower_access=*/false,
+                             /*autodiff_enabled=*/false,
+                             /*real_matrix_enabled=*/false);
+    int stores = 0;
+    for (auto &stmt : ir->as<Block>()->statements) {
+      stores += stmt->is<LocalStoreStmt>();
+    }
+    // The second store has no reader.
+    EXPECT_EQ(stores, 1);
+  }
 }
 
 }  // namespace taichi::lang

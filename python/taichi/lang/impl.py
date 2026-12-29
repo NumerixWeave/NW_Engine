@@ -1,5 +1,8 @@
 # Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import numbers
+import sys
+import warnings
+import weakref
 from types import FunctionType, MethodType
 from typing import Any, Iterable, Sequence
 
@@ -404,6 +407,8 @@ class PyTaichi:
             # https://github.com/taichi-dev/taichi/blob/27bb1dc3227d9273a79fcb318fdb06fd053068f5/tests/python/test_ad_basics.py#L260-L266
             return
 
+        # Refuse before the check bits are placed: the fields stay pending and the next use tries again.
+        get_runtime().prog.check_snode_tree_limit()
         if get_runtime().prog.config().debug:
             if not root.finalized:
                 root._allocate_adjoint_checkbit()
@@ -488,19 +493,44 @@ class PyTaichi:
         self.dual_vars = []
         self.matrix_fields = []
 
+    def _has_pending_fields(self):
+        """Whether :meth:`materialize` has something to do or to report; if not, calling it changes nothing.
+
+        Kernel calls and :meth:`sync` skip :meth:`materialize` on a false answer, so every new step there
+        needs its condition here. A check that raises leaves its fields or builder in place, so the answer
+        stays true and the next call reports the error again.
+        """
+        return (
+            not self.materialized
+            # Fields or SNodes placed under ti.root since the last launch.
+            or not (_root_fb.empty or _root_fb.finalized)
+            # A FieldsBuilder other than ti.root that is not finalized is an error.
+            or len(self.unfinalized_fields_builder) != int(_root_fb in self.unfinalized_fields_builder)
+            # Fields declared since the last launch, placed or not.
+            or bool(self.global_vars or self.grad_vars or self.dual_vars or self.matrix_fields)
+        )
+
     def _register_signal_handlers(self):
         if self._signal_handler_registry is None:
             self._signal_handler_registry = _ti_core.HackedSignalRegister()
 
     def clear(self):
         if self.prog:
-            self.prog.finalize()
-            self.prog = None
+            cudss = sys.modules.get("taichi.nw._cudss")
+            try:
+                if cudss is not None:
+                    cudss.close_all()
+            except Exception as exc:
+                warnings.warn(f"cuDSS cleanup failed during reset: {exc}", RuntimeWarning)
+            finally:
+                self.prog.finalize()
+                self.prog = None
         self._signal_handler_registry = None
         self.materialized = False
 
     def sync(self):
-        self.materialize()
+        if self._has_pending_fields():
+            self.materialize()
         self.prog.synchronize()
 
 
@@ -711,6 +741,10 @@ def create_field_member(dtype, name, needs_grad, needs_dual):
     elif needs_grad or needs_dual:
         raise TaichiRuntimeError(f"{dtype} is not supported for field with `needs_grad=True` or `needs_dual=True`.")
 
+    # Member views can outlive their program and its SNode trees.
+    for member in (x, x_grad, x_dual, x_grad_checkbit):
+        if member is not None:
+            member._field_owner = weakref.ref(prog)
     return x, x_grad, x_dual
 
 

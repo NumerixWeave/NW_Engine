@@ -1,6 +1,8 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 
 #include "taichi/ir/ir.h"
 
+#include <exception>
 #include <numeric>
 #include <thread>
 #include <unordered_map>
@@ -484,6 +486,10 @@ std::unique_ptr<Block> Block::clone() const {
 }
 
 DelayedIRModifier::~DelayedIRModifier() {
+  // An exception can leave a pass before its modifications are applied. A
+  // failed assertion here would then end the process and hide the error.
+  if (std::uncaught_exceptions() > num_exceptions_)
+    return;
   // TODO: destructors should not be interrupted
   TI_ASSERT(to_insert_before_.empty());
   TI_ASSERT(to_insert_after_.empty());

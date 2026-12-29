@@ -91,6 +91,9 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module() {
     // each worker thread's own profiler tree (or nested here when the
     // executor has no threads and runs the tasks inline).
     TI_PROFILER("codegen_run_and_wait_for_tasks");
+    // The tasks refer to local variables. The group waits for them on every
+    // way out of this scope, and wait() throws the error of a failed task.
+    ParallelExecutor::TaskGroup tasks(worker);
     for (int i = 0; i < offloads.size(); i++) {
       auto compile_func = [&, i] {
         TI_PROFILER("codegen_compile_task");
@@ -103,13 +106,13 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module() {
         auto new_data = this->compile_task(i, compile_config_, nullptr, &blk);
         data[i] = std::make_unique<LLVMCompiledTask>(std::move(new_data));
       };
-      worker.enqueue(compile_func);
+      tasks.enqueue(compile_func);
     }
-    worker.flush();
+    tasks.wait();
   }
 
   auto llvm_compiled_kernel = tlctx_.link_compiled_tasks(std::move(data));
-  optimize_module(llvm_compiled_kernel.module.get());
+  optimize_module(llvm_compiled_kernel.module);
   return llvm_compiled_kernel;
 }
 

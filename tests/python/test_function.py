@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import pytest
 
 import taichi as ti
@@ -544,3 +545,104 @@ def test_continue_in_real_func():
         return bar()
 
     assert foo() == 5
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda])
+def test_func_with_control_flow_in_real_func():
+    """Branches, loops and local arrays of a ti.func belong to the real function that calls it."""
+    vec4 = ti.types.vector(4, ti.f32)
+
+    @ti.func
+    def branches(x):
+        r = 0.0
+        if x > 0.5:
+            if x > 0.75:
+                r = x * 2
+            else:
+                r = x + 1
+        else:
+            r = -x
+        return r
+
+    @ti.func
+    def loops(n):
+        total = 0
+        for i in range(n):
+            if i == 2:
+                continue
+            if i > 6:
+                break
+            total += i
+        while True:
+            total -= 5
+            if total < 0:
+                break
+        return total
+
+    @ti.func
+    def table(x, k):
+        m = ti.Matrix.zero(ti.f32, 2, 3)
+        for i in range(2):
+            for j in range(3):
+                m[i, j] = x * (i + 1) + j
+        return m[k % 2, k % 3], m
+
+    @ti.func
+    def body(x, k):
+        entry, m = table(x, k)
+        return ti.Vector([branches(x), ti.cast(loops(k), ti.f32), entry, m[1, 2]], dt=ti.f32)
+
+    def build(decorate):
+        @decorate
+        def inner(x: ti.f32, k: ti.i32) -> vec4:
+            return body(x, k)
+
+        @decorate
+        def outer(x: ti.f32, k: ti.i32) -> vec4:
+            return body(x, k) + 2 * body(x * 0.5, k + 1) + 4 * inner(x, k + 2)
+
+        return outer
+
+    in_real_func, inlined = build(ti.real_func), build(ti.func)
+    n = 17
+    got, want = (ti.Vector.field(4, ti.f32, shape=n) for _ in range(2))
+
+    @ti.kernel
+    def run_inlined():
+        for i in range(n):
+            want[i] = inlined(i / 16, i)
+
+    @ti.kernel
+    def run_real_func():
+        for i in range(n):
+            got[i] = in_real_func(i / 16, i)
+
+    run_inlined()
+    run_real_func()
+    # Every value is a small multiple of 1/32, so the arithmetic is exact.
+    assert len(set(map(tuple, want.to_numpy()))) == n
+    assert (got.to_numpy() == want.to_numpy()).all()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda])
+def test_func_loop_in_real_func_is_serial():
+    """Also where the real function is called outside every loop of the kernel."""
+    x = ti.field(ti.i32, shape=())
+
+    @ti.func
+    def digits(n):
+        for i in range(n):
+            if i == 6:
+                break
+            x[None] = x[None] * 10 + i + 1
+
+    @ti.real_func
+    def run_digits(n: ti.i32):
+        digits(n)
+
+    @ti.kernel
+    def run(n: ti.i32):
+        run_digits(n)
+
+    run(100)
+    assert x[None] == 123456

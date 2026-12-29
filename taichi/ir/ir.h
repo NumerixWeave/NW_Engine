@@ -1,8 +1,11 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 // Intermediate representation system
 
 #pragma once
 
 #include <atomic>
+#include <exception>
 #include <unordered_set>
 #include <unordered_map>
 #include <variant>
@@ -602,6 +605,9 @@ class DelayedIRModifier {
   std::vector<std::pair<Stmt *, Block *>> to_extract_to_block_front_;
   std::vector<std::pair<IRNode *, CompileConfig>> to_type_check_;
   bool modified_{false};
+  // Exceptions in flight at construction. More of them in the destructor mean
+  // that an exception ends the pass.
+  const int num_exceptions_{std::uncaught_exceptions()};
 
  public:
   ~DelayedIRModifier();

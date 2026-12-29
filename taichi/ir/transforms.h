@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
 
 #include <atomic>
@@ -31,6 +33,7 @@ namespace irpass {
 void re_id(IRNode *root);
 void flag_access(IRNode *root);
 void eliminate_immutable_local_vars(IRNode *root);
+void eliminate_local_matrix_copies(IRNode *root);
 bool scalarize(IRNode *root, bool half2_optimization_enabled = false);
 void lower_matrix_ptr(IRNode *root, bool force_scalarize = false);
 bool die(IRNode *root);

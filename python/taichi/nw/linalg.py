@@ -2,9 +2,11 @@
 # Version 2.0; see LICENSE.
 """Whole-field operations on existing Taichi fields.
 
-The operands are ``ti.field``, ``ti.Vector.field`` and ``ti.Matrix.field`` objects
+The updates add_abs, clamp_upper, elementwise_max and lincomb also accept Taichi ndarrays.
+For the other operations the operands are ``ti.field``, ``ti.Vector.field`` and ``ti.Matrix.field`` objects
 used in place: nothing is converted to an ndarray, NumPy or Torch, and operand
-data is never copied. Scalar coefficients and results live in 0-D fields
+data is never copied. Scalar coefficients can be numbers or 0-D float fields. Linear combinations
+can also use field or ndarray diagonals. Scalar reduction results live in 0-D fields
 (``ti.field(dtype, shape=())``), so a reduction can feed a later update without
 a device-to-host read. The only scratch memory is the partial sums of the
 compensated modes (``"kahan"`` and ``"neumaier"``) of the sums: one bank
@@ -23,7 +25,9 @@ Operations: the updates :func:`copy`, :func:`fill`, :func:`scale`,
 :func:`max_abs_into` and :func:`check_finite_into`, the dot products of one
 field with several into a 1-D field, :func:`multi_dot_into`, and the fused
 updates with a sum :func:`update_x_r_and_norm_sq_into` and
-:func:`mul_and_dot_into`. The sparse matrix-vector product :func:`matvec`
+:func:`mul_and_dot_into`. :func:`box_natural_map_into` reduces the natural map
+of a box-constrained problem and counts invalid entries; it takes neither
+``mask=`` nor ``valid=``. The sparse matrix-vector product :func:`matvec`
 of a :class:`CSRMatrix` or :class:`BSR3Matrix` (fields of row pointers,
 column indices and values) is described in ``taichi.nw._spmv``; of the
 keywords below it takes ``valid=`` only. The other operations take
@@ -50,7 +54,7 @@ whose SNode path holds only ``dense`` levels, scalar or with every component of
 a vector/matrix field under one ``dense`` cell (AoS) or each under its own
 ``dense`` chain of the same shape (SoA), any number of dimensions and any index
 offset, element type f32 or f64. Sparse levels (``pointer``, ``bitmasked``,
-``dynamic``, ``hash``), quantized types, struct fields and ndarrays raise
+``dynamic``, ``hash``), quantized types, struct fields and (except for the four updates above) ndarrays raise
 :class:`FieldLayoutError` instead of being handled approximately.
 
 Compiled kernels are shared between fields where the storage allows it. On the
@@ -63,42 +67,68 @@ view: its address in the memory the kernel runs on and its element count), so
 one kernel instance per operation, element type and reduction mode serves every
 field of that kind, whatever its shape, and the kernel's offline-cache key does
 not depend on the field or on the SNode tree it lives in. The array is the
-field's own storage: nothing is copied, and no transfer or wait is added.
+field's own storage: nothing is copied, and no transfer or wait is added. An
+operand the call does not have (no mask, flag or device coefficient) is not
+passed; each set of absent operands has its own instance.
 
 When any operand of a call has no such storage (SoA components, a blocked
 layout with more than one ``dense`` level, a ``dense`` cell shared with other
 fields, components declared with different dtypes, a ``u1`` validity flag or
-mask, another backend) or a ``ti.ad.Tape`` or
+mask, a reordered mesh attribute, whose elements are reached through an index
+map, another backend) or a ``ti.ad.Tape`` or
 forward-mode context is recording, the call uses a kernel taking the fields as
 ``ti.template()`` arguments instead. That kernel addresses each field's own
 SNode, so it is compiled once per distinct set of field objects. Both routes
 evaluate the same expressions per element. Coefficients passed as Python
 numbers are kernel arguments and do not cause a recompile.
 
-A view is formed for one call, after the operands' SNode trees were checked to
-be alive, and is not kept.
+The descriptor and the view of a field are formed on its first use and kept on
+the field object. Every later use first asks the current program for the
+generation of each SNode tree that holds a component of the field, and takes
+them only when every generation is the recorded one (see ``_FieldRecord``), so
+a field of a destroyed tree or of an earlier program is refused as on a first
+use. A call through views also keeps its launch (see ``_KeptLaunch``): the
+same operation on the same field objects checks only that they still have
+their components and live trees, and launches the same kernel instance. Field
+operations are not safe against another thread destroying the SNode tree of an
+operand during the call.
 """
 
+import gc as _gc
+import inspect as _inspect
+import operator as _operator
+import types as _types
 import weakref as _weakref
+from math import prod as _prod
+from functools import lru_cache as _lru_cache
+
+import numpy as _np
 from dataclasses import dataclass as _dataclass
+from functools import cached_property as _cached_property
 from typing import Tuple as _Tuple
 
 from taichi._lib import core as _ti_core
 from taichi._snode.fields_builder import FieldsBuilder as _FieldsBuilder
 from taichi.lang import impl as _impl
+from taichi.lang._ndarray import ScalarNdarray as _ScalarNdarray
 from taichi.lang.exception import TaichiTypeError as _TaichiTypeError
 from taichi.lang.field import Field as _Field
 from taichi.lang.field import ScalarField as _ScalarField
 from taichi.lang.impl import grouped as _grouped
-from taichi.lang.kernel_impl import _FieldView
+from taichi.lang.kernel_impl import _FieldView, _ViewLaunches
 from taichi.lang.kernel_impl import func as _func
 from taichi.lang.kernel_impl import kernel as _kernel
 from taichi.lang.matrix import MatrixField as _MatrixField
 from taichi.lang.matrix import Vector as _Vector
+from taichi.lang.mesh import MeshReorderedMatrixFieldProxy as _MeshReorderedMatrixFieldProxy
+from taichi.lang.mesh import MeshReorderedScalarFieldProxy as _MeshReorderedScalarFieldProxy
 from taichi.lang.misc import i as _axis_i
 from taichi.lang.ops import atomic_max as _atomic_max
 from taichi.lang.ops import bit_cast as _bit_cast
 from taichi.lang.ops import cast as _cast
+from taichi.lang.ops import abs as _abs
+from taichi.lang.ops import min as _min
+from taichi.lang.util import to_numpy_type as _numpy_type, to_taichi_type as _ti_type
 from taichi.lang.ops import max as _max
 from taichi.lang.ops import sqrt as _sqrt
 from taichi.nw import _compensated, _native
@@ -175,8 +205,84 @@ class FieldDescriptor:
     def same_domain(self, other):
         return self.shape == other.shape and self.offset == other.offset
 
+    @_cached_property
+    def _leaf_set(self):
+        return frozenset(self.leaf_snode_ids)
+
     def aliases(self, other):
-        return bool(set(self.leaf_snode_ids) & set(other.leaf_snode_ids))
+        return not self._leaf_set.isdisjoint(other._leaf_set)
+
+
+# Descriptors and views formed since import. A repeated call on the same live
+# fields forms none; tests and the field-call-cost benchmark read the counts.
+_build_counts = {"descriptors": 0, "views": 0}
+
+
+class _FieldRecord:
+    """What ti.nw.linalg knows about the storage of one field object, kept on that object.
+
+    The key has two parts. ``members`` are the component expressions the
+    record was made from, and ``trees`` has one ``(component expression,
+    generation)`` per SNode tree that holds one of them. The record is valid
+    while the field still has these expression objects and the current program
+    reports that generation for each expression in ``trees``. This is
+    sufficient because
+
+    * a generation is drawn from one counter for the whole process and never
+      reused, so a match means the same tree of the same program: a destroyed
+      tree, a tree that took over its id and a tree of a program made after
+      ``ti.reset()`` all give another value;
+    * a component is placed once, in one tree, so components of equal
+      generation live and die together and one of them is asked for all;
+    * the layout, dtypes and buffer address of a tree are fixed from its
+      materialization to its destruction, and the backend is fixed for the
+      program;
+    * the record is an attribute of the field object, so another field, of
+      whatever shape and dtype, has its own.
+
+    ``descriptor`` is None until :func:`_describe` accepted the field,
+    ``views`` maps an element shape or scalar rank to a view or None, and
+    ``is_flag`` says that the field passed :func:`_validity_flag`. A rejected
+    field has none of them and is examined again by every call. ``launches``
+    has the :class:`_KeptLaunch` objects of the operations that write the field.
+    """
+
+    __slots__ = ("members", "trees", "descriptor", "views", "is_flag", "launches")
+
+    def __init__(self, members, trees):
+        self.members = members
+        self.trees = trees
+        self.descriptor = None
+        self.views = {}
+        self.is_flag = False
+        self.launches = {}
+
+
+def _live_record(field):
+    """The :class:`_FieldRecord` of ``field`` when its components and live trees are the recorded ones, else None."""
+    record = field.__dict__.get("_nw_linalg_record")
+    if record is None:
+        return None
+    # By identity: == between expressions builds an expression.
+    members = field._get_field_members()
+    if len(members) != len(record.members) or not all(map(_operator.is_, members, record.members)):
+        return None
+    tree_generation = _impl.get_runtime().prog.field_tree_generation
+    for expression, generation in record.trees:
+        if tree_generation(expression) != generation:
+            return None
+    return record
+
+
+def _new_record(field, generations):
+    """Give ``field`` an empty record for the positive ``generations`` of its components."""
+    members = tuple(field._get_field_members())
+    trees = {}
+    for member, generation in zip(members, generations):
+        trees.setdefault(generation, member.ptr)
+    record = _FieldRecord(members, tuple((expression, generation) for generation, expression in trees.items()))
+    field._nw_linalg_record = record
+    return record
 
 
 def _live_tree_generation(member):
@@ -210,6 +316,12 @@ def describe(field):
 
 def _describe(field, dtypes, dtype_message):
     """:func:`describe` for a field whose dtype is one of ``dtypes``; other dtypes raise ``dtype_message``."""
+    record = _live_record(field) if isinstance(field, (_MatrixField, _ScalarField)) else None
+    if record is not None and record.descriptor is not None:
+        desc = record.descriptor
+        if desc.dtype not in dtypes:
+            raise FieldLayoutError(f"{dtype_message}, got {desc.dtype}")
+        return desc
     if isinstance(field, _MatrixField):
         kind = "vector" if field.ndim == 1 else "matrix"
         element_shape = (field.n,) if field.ndim == 1 else (field.n, field.m)
@@ -262,7 +374,7 @@ def _describe(field, dtypes, dtype_message):
         raise FieldLayoutError("components of the field have different shapes or offsets")
     shape = tuple(field.shape)
     offset = tuple(field.snode.ptr.offset) or (0,) * len(shape)
-    return FieldDescriptor(
+    desc = FieldDescriptor(
         kind=kind,
         shape=shape,
         offset=offset,
@@ -274,6 +386,11 @@ def _describe(field, dtypes, dtype_message):
         snode_tree_generation=generations[0],
         leaf_snode_ids=tuple(chain[0].id for chain in chains),
     )
+    _build_counts["descriptors"] += 1
+    if record is None:
+        record = _new_record(field, generations)
+    record.descriptor = desc
+    return desc
 
 
 def _device_scalar(field, role):
@@ -286,12 +403,20 @@ def _device_scalar(field, role):
 def _validity_flag(field):
     if field is None:
         return
+    record = None
+    generation = 0
     if isinstance(field, _ScalarField):
-        _live_tree_generation(field._get_field_members()[0])
+        record = _live_record(field)
+        if record is not None and record.is_flag:
+            return
+        generation = _live_tree_generation(field._get_field_members()[0])
     if not isinstance(field, _ScalarField) or tuple(field.shape) != ():
         raise FieldLayoutError("valid must be a 0-D integer field (ti.field(ti.i32, shape=()))")
     if field.dtype not in (_primitive_types.i32, _primitive_types.i64, _primitive_types.u1, _primitive_types.i8):
         raise FieldLayoutError(f"valid must be an integer field, got {field.dtype}")
+    if record is None:
+        record = _new_record(field, (generation,))
+    record.is_flag = True
 
 
 def _mask_check(mask, operand):
@@ -326,8 +451,8 @@ def _bits_type(dtype):
     return _primitive_types.i32 if dtype == _primitive_types.f32 else _primitive_types.i64
 
 
-def _view(field, element_shape):
-    """The storage of ``field`` as a one-dimensional array of its elements, or None.
+def _view(field, element_shape, *, scalar_rank=None):
+    """The storage of ``field`` as an array of elements or scalar components, or None.
 
     ``element_shape`` is ``()``, ``(n,)`` or ``(n, m)``. A view exists when
     every component has strided storage (``Program.nw_field_view``: a live
@@ -338,15 +463,37 @@ def _view(field, element_shape):
     cells in row-major order of the field's shape, which makes the array index
     the row-major linear index of the field. Every component must have the
     dtype of the field: a vector or matrix field may be declared with a dtype
-    per component, and an array has one element type.
+    per component, and an array has one element type. A reordered mesh
+    attribute has no view: its index goes through a map, which an array of its
+    storage would skip.
+
+    With scalar_rank=1 the array indexes individual scalar components in
+    storage order. Rank zero addresses a single scalar without an index.
+    The answer, None included, is kept in the record of the field and
+    returned again while that record is valid.
     """
-    prog = _impl.get_runtime().prog
-    members = field._get_field_members()
     # Liveness comes first: the dtype and shape of a field are read from its
     # SNodes, which are freed with their tree.
-    for member in members:
-        if prog.field_tree_generation(member.ptr) <= 0:
+    record = _live_record(field)
+    if record is None:
+        prog = _impl.get_runtime().prog
+        generations = [prog.field_tree_generation(member.ptr) for member in field._get_field_members()]
+        if any(generation <= 0 for generation in generations):
             return None
+        record = _new_record(field, generations)
+    key = element_shape if scalar_rank is None else scalar_rank
+    if key not in record.views:
+        record.views[key] = _form_view(field, element_shape, scalar_rank)
+        _build_counts["views"] += 1
+    return record.views[key]
+
+
+def _form_view(field, element_shape, scalar_rank=None):
+    """:func:`_view` of a field whose components are all in live trees, read from its SNodes."""
+    if isinstance(field, (_MeshReorderedScalarFieldProxy, _MeshReorderedMatrixFieldProxy)):
+        return None
+    prog = _impl.get_runtime().prog
+    members = field._get_field_members()
     dtype = field.dtype
     if dtype not in _VIEW_TYPES:
         return None
@@ -365,12 +512,17 @@ def _view(field, element_shape):
         address, stride, count = storage
         if count != num_elements:
             return None
-        if count > 1 and stride != len(members) * size:
+        if (count > 1 or (scalar_rank is not None and stride)) and stride != len(members) * size:
             return None
         if k == 0:
             first = address
         elif address != first + k * size:
             return None
+    if scalar_rank is not None:
+        count = num_elements * len(members)
+        if scalar_rank == 0 and count != 1:
+            return None
+        return _FieldView(first, count * size, () if scalar_rank == 0 else (count,), dtype)
     element_type = dtype
     if element_shape:
         element_type = _ti_core.get_type_factory_instance().get_tensor_type(list(element_shape), dtype)
@@ -425,6 +577,180 @@ def _optional_views(*operands):
     return [next(present) if field is not None else None for field, _ in operands]
 
 
+class _Instances:
+    """The compiled instances of all variants of a :class:`_ViewKernel`, counted when asked."""
+
+    __slots__ = ("_variants",)
+
+    def __init__(self, variants):
+        self._variants = variants
+
+    def __len__(self):
+        return sum(len(kernel._primal.compiled_kernels) for kernel in self._variants.values())
+
+
+class _ViewKernel:
+    """Decorator: a kernel over field views in which an array or number argument may be None.
+
+    Setting an argument costs host time at every launch, read or not.
+    Each set of absent arguments therefore has its own Taichi kernel, made from
+    the same function on first use, in which those parameters are
+    ``ti.template()`` and receive None, as the kernels of the template route
+    do. The body must reach an absent argument only under ``ti.static``.
+    ``_primal.compiled_kernels`` has the length it has for a plain kernel: the
+    number of compiled instances in this program.
+    """
+
+    def __init__(self, fn):
+        self._fn = fn
+        self._names = tuple(_inspect.signature(fn).parameters)
+        # Positions of the launch arguments: everything but the template parameters.
+        self._launched = tuple(
+            i for i, name in enumerate(self._names) if not isinstance(fn.__annotations__[name], _template)
+        )
+        self._variants = {}
+        self._primal = self
+        self.compiled_kernels = _Instances(self._variants)
+
+    def __call__(self, *args):
+        self.variant(args)(*args)
+
+    def variant(self, args):
+        """The Taichi kernel for the arguments that are None in ``args``."""
+        absent = tuple([i for i in self._launched if args[i] is None])
+        kernel = self._variants.get(absent)
+        if kernel is None:
+            kernel = self._variants[absent] = self._make(absent)
+        return kernel
+
+    def _make(self, absent):
+        fn = self._fn
+        variant = _types.FunctionType(fn.__code__, fn.__globals__, fn.__name__, fn.__defaults__, fn.__closure__)
+        variant.__annotations__ = {**fn.__annotations__, **{self._names[i]: _template() for i in absent}}
+        return _kernel(variant)
+
+
+def _launch_array_kernel(body, args, collect):
+    """Release array arguments held by cyclic AST closures after compilation."""
+    kernel = body.variant(args)
+    compiled = kernel._primal.compiled_kernels
+    before = len(compiled)
+    completed = False
+    try:
+        kernel(*args)
+        completed = True
+    finally:
+        # A failed compilation can retain arguments without adding a cache entry.
+        if not completed or len(compiled) != before:
+            collect()
+
+
+# Launches kept per written field; the next one beyond it empties the table.
+_MAX_KEPT_LAUNCHES = 1024
+
+
+class _KeptLaunch:
+    """The launch that one operation made on one set of operands, through field views.
+
+    Everything an operation checks about its operands (kind, shape, offset,
+    dtype, layout, shared storage, the role of each) and everything that
+    selects the kernel instance follows from which fields it was given, which
+    of them are absent, and what their records hold. :func:`_kept_launch`
+    therefore returns a kept launch only for the same operation and field
+    objects with their recorded components in live trees. Coefficients given
+    as numbers are not part of it: the caller puts the current ones into
+    ``args``.
+
+    ``records`` has one entry per operand: its :class:`_FieldRecord`, or None
+    for an absent operand and for one that repeats an earlier operand.
+    ``trees`` has one ``(component expression, generation)`` per SNode tree
+    that holds any operand or the partial-sum bank. ``kernel`` and ``key`` are
+    the Taichi kernel and its instance, ``args`` the arguments, ``views`` the
+    launch contexts in which the arrays of ``args`` are set. No field is
+    referenced, so a kept launch does not prolong the life of an operand.
+    """
+
+    __slots__ = ("records", "trees", "kernel", "key", "args", "views")
+
+    def __init__(self, records, trees, kernel, key, args):
+        self.records = records
+        self.trees = trees
+        self.kernel = kernel
+        self.key = key
+        self.args = args
+        self.views = _ViewLaunches()
+
+    def run(self, args):
+        """Launch with ``args``: those kept here, in which the caller may have replaced numbers only."""
+        self.kernel._launch_instance(self.key, *args, views=self.views)
+
+
+def _kept_launch(name, mode, operands):
+    """The :class:`_KeptLaunch` of operation ``name`` in ``mode`` on ``operands``, or None.
+
+    ``operands`` are the fields of the call in a fixed order, None for an
+    absent one, the written field first. None means that the call has to go
+    through all its checks; nothing is raised here for an operand of any type.
+
+    The caller converts its numbers (:func:`_plain_number`) and ``mode``
+    (:func:`_check_reduction_mode`) before this call: a conversion can run code
+    of the user, which may give an operand other components, and between the
+    checks here and the launch nothing of the kind may run.
+    """
+    runtime = _impl.get_runtime()
+    # The conditions of _views.
+    if not _field_views_enabled or runtime.target_tape is not None or runtime.fwd_mode_manager is not None:
+        return None
+    try:
+        launch = operands[0]._nw_linalg_record.launches[(name, mode, *map(id, operands))]
+        for field, record in zip(operands, launch.records):
+            if record is None:
+                continue
+            # An id can be that of a later object; a record belongs to one field.
+            if field._nw_linalg_record is not record:
+                return None
+            # By identity, as in _live_record.
+            members, kept = field._get_field_members(), record.members
+            if len(members) != len(kept) or members[0] is not kept[0]:
+                return None
+            if len(kept) > 1 and not all(map(_operator.is_, members, kept)):
+                return None
+    except (AttributeError, KeyError):
+        return None
+    tree_generation = runtime.prog.field_tree_generation
+    for expression, generation in launch.trees:
+        if tree_generation(expression) != generation:
+            return None
+    return launch
+
+
+def _keep_launch(name, mode, operands, kernel, args, bank=None):
+    """Keep the launch of the :class:`_ViewKernel` ``kernel`` with ``args`` that a call has just made.
+
+    ``name``, ``mode`` and ``operands`` are those the next call gives to
+    :func:`_kept_launch`. ``bank`` is the partial-sum field of a compensated
+    mode, which is no operand but has to be alive as well.
+    """
+    primal = kernel.variant(args)._primal
+    # The full lookup, with its checks of the arguments; the instance exists.
+    key = primal.ensure_compiled(*args)
+    records = []
+    for k, field in enumerate(operands):
+        known = field is None or any(field is other for other in operands[:k])
+        records.append(None if known else field._nw_linalg_record)
+    trees = {}
+    for record in records + [None if bank is None else bank._nw_linalg_record]:
+        if record is not None:
+            for expression, generation in record.trees:
+                trees.setdefault(generation, expression)
+    launches = records[0].launches
+    if len(launches) >= _MAX_KEPT_LAUNCHES:
+        launches.clear()
+    launches[(name, mode, *map(id, operands))] = _KeptLaunch(
+        tuple(records), tuple((expression, generation) for generation, expression in trees.items()), primal, key, args
+    )
+
+
 # Element bodies and launch-wide values shared by the kernels of both routes.
 # A kernel of the view route indexes arrays with the linear index i and its 0-D
 # arguments with 0; a kernel of the template route indexes fields with the
@@ -439,8 +765,7 @@ def _optional_views(*operands):
 def _enabled(flags: _template(), at: _template(), given: _template()):
     """1 when ``flags[at]`` is nonzero or ``given`` is False (no flag), else 0.
 
-    Absent flags are not read: the view route passes another array in their
-    place.
+    An absent ``flags`` is None and is not read.
     """
     on = 1
     if _impl.static(given):
@@ -492,7 +817,7 @@ def _update_element(x: _template(), y: _template(), i: _template(), ca, cb, op: 
         y[i] = cb * y[i] + ca * x[i]
 
 
-@_kernel
+@_ViewKernel
 def _update_view_kernel(
     a: _NdarrayType(),
     a_value: _primitive_types.f64,
@@ -503,17 +828,21 @@ def _update_view_kernel(
     mask: _NdarrayType(),
     valid: _NdarrayType(),
     op: _template(),
-    given: _template(),
     dtype: _template(),
 ):
-    # given says which of a, b, mask and valid the caller passed; an absent
-    # one is not read, and the caller passes another view in its place.
-    ca = _cast(_coefficient(a, a_value, _impl.static(given[0]), 0), dtype)
-    cb = _cast(_coefficient(b, b_value, _impl.static(given[1]), 0), dtype)
-    go = _enabled(valid, 0, _impl.static(given[3]))
+    # An absent argument is None: a device coefficient, mask or flag the caller
+    # did not pass, and x, a_value or b_value for an operation that does not
+    # read it.
+    ca = _cast(0, dtype)
+    if _impl.static(_given(a_value)):
+        ca = _cast(_coefficient(a, a_value, _impl.static(_given(a)), 0), dtype)
+    cb = _cast(0, dtype)
+    if _impl.static(_given(b_value)):
+        cb = _cast(_coefficient(b, b_value, _impl.static(_given(b)), 0), dtype)
+    go = _enabled(valid, 0, _impl.static(_given(valid)))
     for i in range(y.shape[0]):
         if go != 0:
-            if _enabled(mask, i, _impl.static(given[2])) != 0:
+            if _enabled(mask, i, _impl.static(_given(mask))) != 0:
                 _update_element(x, y, i, ca, cb, op)
 
 
@@ -550,6 +879,11 @@ def _product(x: _template(), y: _template(), i: _template(), dtype: _template())
     return _cast(x[i], dtype) * _cast(y[i], dtype)
 
 
+def _second(x, y):
+    """The second factor of a sum of products: ``y``, or ``x`` when ``y`` is None (a squared norm)."""
+    return x if y is None else y
+
+
 @_func
 def _finish(total, root: _template()):
     if _impl.static(root):
@@ -557,7 +891,7 @@ def _finish(total, root: _template()):
     return total
 
 
-@_kernel
+@_ViewKernel
 def _sum_view_kernel(
     out: _NdarrayType(),
     x: _NdarrayType(),
@@ -569,11 +903,13 @@ def _sum_view_kernel(
 ):
     # The sum goes through a local variable: Taichi gives each thread its own
     # partial sum for a reduction into a local or a 0-D field, but not for one
-    # into an array element.
+    # into an array element. On CUDA every launched thread adds its partial to
+    # the total, so the loop end of the reductions is the array's length
+    # itself, from which the launcher sizes the grid, and not an expression.
     total = _cast(0, dtype)
     for i in range(x.shape[0]):
         if _enabled(mask, i, _impl.static(has_mask)) != 0:
-            total += _product(x, y, i, dtype)
+            total += _product(x, _second(x, y), i, dtype)
     out[0] = _finish(total, root)
 
 
@@ -662,7 +998,7 @@ def _max_abs_result(m, finite: _template(), dtype: _template(), out_dtype: _temp
     return _bit_cast(wide, out_dtype)
 
 
-@_kernel
+@_ViewKernel
 def _max_abs_view_kernel(
     out: _NdarrayType(),
     x: _NdarrayType(),
@@ -770,7 +1106,7 @@ def _sum_compensated_kernel(
         out[None] = _finish(_fold_partials(bank, 0, num_partials, stride, mode, out.dtype), root)
 
 
-@_kernel
+@_ViewKernel
 def _sum_compensated_view_kernel(
     out: _NdarrayType(),
     x: _NdarrayType(),
@@ -792,7 +1128,7 @@ def _sum_compensated_view_kernel(
         bank[c * stride] = _cast(0, dtype)
     for i in range(x.shape[0]):
         if _enabled(mask, i, _impl.static(has_mask)) != 0:
-            bank[((i // chunk) % num_partials) * stride] += _product(x, y, i, dtype)
+            bank[((i // chunk) % num_partials) * stride] += _product(x, _second(x, y), i, dtype)
     for _ in range(1):
         out[0] = _finish(_fold_partials(bank, 0, num_partials, stride, mode, dtype), root)
 
@@ -800,12 +1136,12 @@ def _sum_compensated_view_kernel(
 # Several dot products of x in one pass. The m sums are the components of one
 # local vector, so each thread keeps its own partial vector as it does a
 # scalar sum; in the compensated modes sum k has its own block of partials in
-# the bank (see _partial_bank). The view kernels take _MAX_MULTI array
-# arguments for the ys, of which the first m are read; m is a template
-# argument, so there is one instance per m.
+# the bank (see _partial_bank). The view kernels have _MAX_MULTI parameters
+# for the ys, of which the first m are arrays and the others None; m is a
+# template argument, so there is one instance per m.
 
 
-@_kernel
+@_ViewKernel
 def _multi_sum_view_kernel(
     outs: _NdarrayType(),
     x: _NdarrayType(),
@@ -844,7 +1180,7 @@ def _multi_sum_kernel(
         outs[first + k] = total[k]
 
 
-@_kernel
+@_ViewKernel
 def _multi_sum_compensated_view_kernel(
     outs: _NdarrayType(),
     x: _NdarrayType(),
@@ -916,7 +1252,7 @@ def _multi_sum_compensated_kernel(
 
 # Fused update and sum. Operands u, v, w, t are, for op "xr"
 # (update_x_r_and_norm_sq_into), x, r, p and Ap; for op "zd"
-# (mul_and_dot_into), z, r, diag and diag again. ca and cb are alpha and
+# (mul_and_dot_into), z, r, diag and None. ca and cb are alpha and
 # -alpha in the dtype of the fields.
 
 
@@ -943,7 +1279,7 @@ def _fused_element(
     return _product(v, u, i, dtype)
 
 
-@_kernel
+@_ViewKernel
 def _fused_view_kernel(
     out: _NdarrayType(),
     u: _NdarrayType(),
@@ -997,7 +1333,7 @@ def _fused_kernel(
         out[None] = total
 
 
-@_kernel
+@_ViewKernel
 def _fused_compensated_view_kernel(
     out: _NdarrayType(),
     u: _NdarrayType(),
@@ -1128,10 +1464,20 @@ def _update_operands(name, x, y, roles=("x", "y")):
     return dx, dy
 
 
+def _plain_number(value):
+    """A coefficient as the caller gave it when it is a field, else as a Python float.
+
+    The conversion runs ``__float__`` of the caller's object, so it comes
+    before anything is read from the operands.
+    """
+    return value if isinstance(value, _Field) else float(value)
+
+
 def _coefficient_arg(name, role, value, factor, target, dt):
     """Kernel arguments ``(field, number)`` of a coefficient of an update writing ``target`` (descriptor ``dt``).
 
-    A 0-D float field is read on the device and multiplied by ``factor``
+    ``value`` comes from :func:`_plain_number` and ``factor`` is a float. A
+    0-D float field is read on the device and multiplied by ``factor``
     there; a Python number is multiplied by ``factor`` here. Both products
     are f64.
     """
@@ -1139,28 +1485,40 @@ def _coefficient_arg(name, role, value, factor, target, dt):
         dv = _device_scalar(value, role)
         if dv.aliases(dt):
             raise FieldLayoutError(f"{name} coefficient {role} is stored in {target}")
-        return value, float(factor)
-    return None, float(value) * float(factor)
+        return value, _coefficient_number(value, factor)
+    return None, _coefficient_number(value, factor)
 
 
-def _launch_update(op, x, y, dy, a=(None, 1.0), b=(None, 1.0), mask=None, valid=None):
+def _coefficient_number(value, factor):
+    """The number of :func:`_coefficient_arg`."""
+    return factor if isinstance(value, _Field) else value * factor
+
+
+def _run_update_again(launch, a_value, b_value):
+    """Run the kept launch of an update with these numbers (None for one that the update does not read)."""
+    args = launch.args
+    launch.run((args[0], a_value, args[2], b_value, *args[4:]))
+
+
+def _launch_update(op, x, y, dy, a=(None, None), b=(None, None), mask=None, valid=None):
     """Run update ``op`` writing ``y``; ``a`` and ``b`` are pairs from :func:`_coefficient_arg`.
 
-    ``x`` is read only by the operations that have it; the others pass ``y``.
+    ``x``, ``a`` and ``b`` are left out by the operations that do not read them.
     """
     (a_field, a_value), (b_field, b_value) = a, b
     views = _optional_views(
         (x, dy.element_shape), (y, dy.element_shape), (a_field, ()), (b_field, ()), (mask, ()), (valid, ())
     )
     if views is None:
+        # These kernels always take both numbers.
+        a_value = 1.0 if a_value is None else a_value
+        b_value = 1.0 if b_value is None else b_value
         _update_kernel(a_field, a_value, b_field, b_value, x, y, mask, valid, op)
         return
-    # An absent coefficient, mask or flag is not read by the kernel; the view
-    # of y fills its argument.
-    view_y = views[1]
-    view_x, _, view_a, view_b, view_mask, view_valid = [view_y if view is None else view for view in views]
-    given = (a_field is not None, b_field is not None, mask is not None, valid is not None)
-    _update_view_kernel(view_a, a_value, view_b, b_value, view_x, view_y, view_mask, view_valid, op, given, dy.dtype)
+    view_x, view_y, view_a, view_b, view_mask, view_valid = views
+    args = (view_a, a_value, view_b, b_value, view_x, view_y, view_mask, view_valid, op, dy.dtype)
+    _update_view_kernel(*args)
+    _keep_launch(op, None, (y, x, a_field, b_field, mask, valid), _update_view_kernel, args)
 
 
 def copy(dst, src, *, mask=None, valid=None):
@@ -1173,6 +1531,10 @@ def copy(dst, src, *, mask=None, valid=None):
     ``valid`` (a 0-D integer field) nothing is written when
     ``valid[None] == 0`` on the device.
     """
+    launch = _kept_launch("copy", None, (dst, src, None, None, mask, valid))
+    if launch is not None:
+        launch.run(launch.args)
+        return
     _, dd = _update_operands("copy", src, dst, ("src", "dst"))
     _validity_flag(valid)
     _mask_check(mask, dd)
@@ -1187,11 +1549,17 @@ def fill(out, value, *, mask=None, valid=None):
     ``out`` once. A ``value`` field must not be stored in ``out``. ``mask``
     and ``valid`` act as in :func:`copy`.
     """
+    value = _plain_number(value)
+    value_field = value if isinstance(value, _Field) else None
+    launch = _kept_launch("fill", None, (out, None, value_field, None, mask, valid))
+    if launch is not None:
+        _run_update_again(launch, _coefficient_number(value, 1.0), None)
+        return
     do = describe(out)
     _validity_flag(valid)
     _mask_check(mask, do)
     a = _coefficient_arg("fill", "value", value, 1.0, "out", do)
-    _launch_update("fill", out, out, do, a=a, mask=mask, valid=valid)
+    _launch_update("fill", None, out, do, a=a, mask=mask, valid=valid)
 
 
 def scale(alpha, y, *, mask=None, valid=None):
@@ -1202,11 +1570,17 @@ def scale(alpha, y, *, mask=None, valid=None):
     an ``alpha`` field must not be stored in ``y``. ``mask`` and ``valid``
     act as in :func:`copy`.
     """
+    alpha = _plain_number(alpha)
+    alpha_field = alpha if isinstance(alpha, _Field) else None
+    launch = _kept_launch("scale",None, (y, None, alpha_field, None, mask, valid))
+    if launch is not None:
+        _run_update_again(launch, _coefficient_number(alpha, 1.0), None)
+        return
     dy = describe(y)
     _validity_flag(valid)
     _mask_check(mask, dy)
     a = _coefficient_arg("scale", "alpha", alpha, 1.0, "y", dy)
-    _launch_update("scale", y, y, dy, a=a, mask=mask, valid=valid)
+    _launch_update("scale", None, y, dy, a=a, mask=mask, valid=valid)
 
 
 def axpy(alpha, x, y, *, scale=1.0, mask=None, valid=None):
@@ -1221,6 +1595,12 @@ def axpy(alpha, x, y, *, scale=1.0, mask=None, valid=None):
     part of it. The coefficient is formed in f64 and rounded to the field dtype
     once.
     """
+    alpha, scale = _plain_number(alpha), float(scale)
+    alpha_field = alpha if isinstance(alpha, _Field) else None
+    launch = _kept_launch("axpy",None, (y, x, alpha_field, None, mask, valid))
+    if launch is not None:
+        _run_update_again(launch, _coefficient_number(alpha, scale), None)
+        return
     _, dy = _update_operands("axpy", x, y)
     _validity_flag(valid)
     _mask_check(mask, dy)
@@ -1237,6 +1617,14 @@ def axpby(alpha, x, beta, y, *, scale_x=1.0, scale_y=1.0, mask=None, valid=None)
     ``y`` once. A coefficient field must not be stored in ``y``. Operands,
     ``mask`` and ``valid`` are as in :func:`axpy`.
     """
+    alpha, scale_x = _plain_number(alpha), float(scale_x)
+    beta, scale_y = _plain_number(beta), float(scale_y)
+    alpha_field = alpha if isinstance(alpha, _Field) else None
+    beta_field =beta if isinstance(beta, _Field) else None
+    launch = _kept_launch("axpby", None, (y, x, alpha_field, beta_field, mask, valid))
+    if launch is not None:
+        _run_update_again(launch, _coefficient_number(alpha, scale_x), _coefficient_number(beta, scale_y))
+        return
     _, dy = _update_operands("axpby", x, y)
     _validity_flag(valid)
     _mask_check(mask, dy)
@@ -1246,8 +1634,15 @@ def axpby(alpha, x, beta, y, *, scale_x=1.0, scale_y=1.0, mask=None, valid=None)
 
 
 def _check_reduction_mode(name, reduction_mode):
-    if reduction_mode not in _REDUCTION_MODES:
-        raise ValueError(f"{name} reduction_mode must be one of {_REDUCTION_MODES}, got {reduction_mode!r}")
+    """The entry of ``_REDUCTION_MODES`` equal to ``reduction_mode``; ValueError when there is none.
+
+    The operations go on with the returned ``str``. The caller's object only
+    has to compare equal to it; a ``str`` subclass need not be hashable.
+    """
+    for mode in _REDUCTION_MODES:
+        if mode == reduction_mode:
+            return mode
+    raise ValueError(f"{name} reduction_mode must be one of {_REDUCTION_MODES}, got {reduction_mode!r}")
 
 
 def _reduction_out(name, out, dx):
@@ -1270,8 +1665,11 @@ def _launch_sum(name, out, do, x, y, dx, mask, reduction_mode, root):
             _sum_kernel(out, x, y, mask, root)
             return
         view_out, view_x, view_y, view_mask = views
-        view_mask = view_x if view_mask is None else view_mask
-        _sum_view_kernel(view_out, view_x, view_y, view_mask, has_mask, root, do.dtype)
+        # A squared norm passes its field once.
+        view_y = None if y is x else view_y
+        args = (view_out, view_x, view_y, view_mask, has_mask, root, do.dtype)
+        _sum_view_kernel(*args)
+        _keep_launch(name, reduction_mode, (out, x, y, mask), _sum_view_kernel, args)
         return
     _native.check_native_arch(f'ti.nw.linalg.{name}(reduction_mode="{reduction_mode}")')
     num_elements = 1
@@ -1285,9 +1683,8 @@ def _launch_sum(name, out, do, x, y, dx, mask, reduction_mode, root):
         _sum_compensated_kernel(out, x, y, mask, bank, num_partials, chunk, stride, reduction_mode, root)
         return
     view_out, view_x, view_y, view_mask, view_bank = views
-    # An absent mask is not read; the view of x fills its argument.
-    view_mask = view_x if view_mask is None else view_mask
-    _sum_compensated_view_kernel(
+    view_y = None if y is x else view_y
+    args = (
         view_out,
         view_x,
         view_y,
@@ -1301,6 +1698,8 @@ def _launch_sum(name, out, do, x, y, dx, mask, reduction_mode, root):
         root,
         do.dtype,
     )
+    _sum_compensated_view_kernel(*args)
+    _keep_launch(name, reduction_mode, (out, x, y, mask), _sum_compensated_view_kernel, args, bank)
 
 
 def dot_into(out, x, y, *, reduction_mode="atomic", mask=None):
@@ -1352,7 +1751,11 @@ def dot_into(out, x, y, *, reduction_mode="atomic", mask=None):
     the plain sum in every mode (+inf, -inf or NaN), not the NaN that the
     compensation would produce.
     """
-    _check_reduction_mode("dot_into", reduction_mode)
+    reduction_mode = _check_reduction_mode("dot_into", reduction_mode)
+    launch = _kept_launch("dot_into", reduction_mode, (out, x, y, mask))
+    if launch is not None:
+        launch.run(launch.args)
+        return
     dx, dy = describe(x), describe(y)
     do = _device_scalar(out, "out")
     if not dx.same_domain(dy) or dx.element_shape != dy.element_shape:
@@ -1374,9 +1777,13 @@ def norm_sq_into(out, x, *, reduction_mode="atomic", mask=None):
 
     ``out``, ``reduction_mode``, its backends and error bounds, and ``mask``
     are as in :func:`dot_into` with ``y`` = ``x``: it is the same sum, with
-    the same kernels and partial-sum bank.
+    the same partial-sum bank.
     """
-    _check_reduction_mode("norm_sq_into", reduction_mode)
+    reduction_mode = _check_reduction_mode("norm_sq_into", reduction_mode)
+    launch = _kept_launch("norm_sq_into", reduction_mode, (out, x, x, mask))
+    if launch is not None:
+        launch.run(launch.args)
+        return
     dx = describe(x)
     do = _reduction_out("norm_sq_into", out, dx)
     _mask_check(mask, dx)
@@ -1391,22 +1798,26 @@ def norm_into(out, x, *, reduction_mode="atomic", mask=None):
     kernel's ``fast_math`` setting, which on CUDA allows an approximate f32
     square root.
     """
-    _check_reduction_mode("norm_into", reduction_mode)
+    reduction_mode = _check_reduction_mode("norm_into", reduction_mode)
+    launch = _kept_launch("norm_into", reduction_mode, (out, x, x, mask))
+    if launch is not None:
+        launch.run(launch.args)
+        return
     dx = describe(x)
     do = _reduction_out("norm_into", out, dx)
     _mask_check(mask, dx)
     _launch_sum("norm_into", out, do, x, x, dx, mask, reduction_mode, True)
 
 
-def _launch_max_abs(out, x, dx, mask, finite, out_dtype):
+def _launch_max_abs(name, out, x, dx, mask, finite, out_dtype):
     views = _optional_views((out, ()), (x, dx.element_shape), (mask, ()))
     if views is None:
         _max_abs_kernel(out, x, mask, finite)
         return
     view_out, view_x, view_mask = views
-    _max_abs_view_kernel(
-        view_out, view_x, view_x if view_mask is None else view_mask, mask is not None, finite, dx.dtype, out_dtype
-    )
+    args = (view_out, view_x, view_mask, mask is not None, finite, dx.dtype, out_dtype)
+    _max_abs_view_kernel(*args)
+    _keep_launch(name, None, (out, x, mask), _max_abs_view_kernel, args)
 
 
 def max_abs_into(out, x, *, mask=None):
@@ -1422,10 +1833,14 @@ def max_abs_into(out, x, *, mask=None):
     An f32 ``x`` into an f64 ``out`` is widened exactly, subnormals
     included.
     """
+    launch = _kept_launch("max_abs_into", None, (out, x, mask))
+    if launch is not None:
+        launch.run(launch.args)
+        return
     dx = describe(x)
     do = _reduction_out("max_abs_into", out, dx)
     _mask_check(mask, dx)
-    _launch_max_abs(out, x, dx, mask, False, do.dtype)
+    _launch_max_abs("max_abs_into", out, x, dx, mask, False, do.dtype)
 
 
 def check_finite_into(flag, x, *, mask=None):
@@ -1436,12 +1851,16 @@ def check_finite_into(flag, x, *, mask=None):
     under ``fast_math``. With ``mask`` only the elements where the mask is
     nonzero are tested; with no active element the flag is 1.
     """
+    launch = _kept_launch("check_finite_into", None, (flag, x, mask))
+    if launch is not None:
+        launch.run(launch.args)
+        return
     dx = describe(x)
     df = _describe(flag, (_primitive_types.i32,), "check_finite_into flag must be an i32 field")
     if df.kind != "scalar" or df.shape != ():
         raise FieldLayoutError("check_finite_into flag must be a 0-D i32 field (ti.field(ti.i32, shape=()))")
     _mask_check(mask, dx)
-    _launch_max_abs(flag, x, dx, mask, True, None)
+    _launch_max_abs("check_finite_into", flag, x, dx, mask, True, None)
 
 
 def _num_elements(desc):
@@ -1467,13 +1886,14 @@ def _launch_multi(outs, do, x, dx, group, first, mask, reduction_mode, bank, par
             _multi_sum_compensated_kernel(outs, x, tuple(group), mask, bank, start, *partition, reduction_mode)
         return
     view_outs, view_x = views[0], views[1]
-    # Unused y slots and an absent mask are not read; the view of x fills them.
-    view_ys = views[2 : 2 + m] + [view_x] * (_MAX_MULTI - m)
-    view_mask = view_x if views[2 + m] is None else views[2 + m]
+    view_ys = views[2 : 2 + m] + [None] * (_MAX_MULTI - m)
+    view_mask = views[2 + m]
     if bank is None:
-        _multi_sum_view_kernel(view_outs, view_x, *view_ys, view_mask, first, m, has_mask, do.dtype)
+        kernel = _multi_sum_view_kernel
+        args = (view_outs, view_x, *view_ys, view_mask, first, m, has_mask, do.dtype)
     else:
-        _multi_sum_compensated_view_kernel(
+        kernel = _multi_sum_compensated_view_kernel
+        args = (
             view_outs,
             view_x,
             *view_ys,
@@ -1486,6 +1906,10 @@ def _launch_multi(outs, do, x, dx, group, first, mask, reduction_mode, bank, par
             has_mask,
             do.dtype,
         )
+    kernel(*args)
+    if first == 0:
+        # The whole of a later call with these fields as ys.
+        _keep_launch("multi_dot_into", reduction_mode, (outs, x, *group, mask), kernel, args, bank)
 
 
 def multi_dot_into(outs, x, ys, *, reduction_mode="atomic", mask=None):
@@ -1518,10 +1942,15 @@ def multi_dot_into(outs, x, ys, *, reduction_mode="atomic", mask=None):
     each mode and element type, and serves every field of that kind.
     """
     name = "multi_dot_into"
-    _check_reduction_mode(name, reduction_mode)
+    reduction_mode = _check_reduction_mode(name, reduction_mode)
     ys = tuple(ys)
     if not ys:
         raise ValueError("multi_dot_into needs at least one field in ys")
+    if len(ys) <= _MAX_MULTI:
+        launch = _kept_launch(name, reduction_mode, (outs, x, *ys, mask))
+        if launch is not None:
+            launch.run(launch.args)
+            return
     dx = describe(x)
     dys = [describe(y) for y in ys]
     for k, dy in enumerate(dys):
@@ -1633,16 +2062,16 @@ def _launch_fused(op, name, out, do, operands, dx, a, mask, valid, reduction_mod
                 out, u, v, w, t, a_field, a_value, mask, valid, bank, *partition, reduction_mode, op
             )
         return
-    # An absent coefficient, mask or flag is not read; the view of v fills its argument.
-    view_v = views[2]
-    view_out, view_u, _, view_w, view_t, view_a, view_mask, view_valid, view_bank = [
-        view_v if view is None else view for view in views
-    ]
+    view_out, view_u, view_v, view_w, view_t, view_a, view_mask, view_valid, view_bank = views
     args = (view_out, view_u, view_v, view_w, view_t, view_a, a_value, view_mask, view_valid)
     if bank is None:
-        _fused_view_kernel(*args, op, given, dx.dtype, do.dtype)
+        kernel = _fused_view_kernel
+        args += (op, given, dx.dtype, do.dtype)
     else:
-        _fused_compensated_view_kernel(*args, view_bank, *partition, reduction_mode, op, given, dx.dtype, do.dtype)
+        kernel = _fused_compensated_view_kernel
+        args += (view_bank, *partition, reduction_mode, op, given, dx.dtype, do.dtype)
+    kernel(*args)
+    _keep_launch(name, reduction_mode, (out, u, v, w, t, a_field, mask, valid), kernel, args, bank)
 
 
 def update_x_r_and_norm_sq_into(r2_out, x, r, alpha, p, Ap, *, reduction_mode="atomic", mask=None, valid=None):
@@ -1673,7 +2102,15 @@ def update_x_r_and_norm_sq_into(r2_out, x, r, alpha, p, Ap, *, reduction_mode="a
     are updated and summed.
     """
     name = "update_x_r_and_norm_sq_into"
-    _check_reduction_mode(name, reduction_mode)
+    reduction_mode = _check_reduction_mode(name, reduction_mode)
+    alpha = _plain_number(alpha)
+    alpha_field =alpha if isinstance(alpha, _Field) else None
+    launch = _kept_launch(name, reduction_mode, (r2_out, x, r, p, Ap, alpha_field, mask, valid))
+    if launch is not None:
+        args = launch.args
+        # The number of the coefficient is argument 6 of both kernels.
+        launch.run((*args[:6], _coefficient_number(alpha, 1.0), *args[7:]))
+        return
     descs = _fused_operands(
         name, [("x", x), ("r", r)], [("p", p), ("Ap", Ap)], {("x", "p"), ("r", "p"), ("r", "Ap")}
     )
@@ -1709,40 +2146,550 @@ def mul_and_dot_into(out, z, diag, r, *, reduction_mode="atomic", mask=None, val
     summed.
     """
     name = "mul_and_dot_into"
-    _check_reduction_mode(name, reduction_mode)
+    reduction_mode = _check_reduction_mode(name, reduction_mode)
+    launch = _kept_launch(name, reduction_mode, (out, z,r, diag, None, None, mask, valid))
+    if launch is not None:
+        launch.run(launch.args)
+        return
     descs = _fused_operands(name, [("z", z)], [("diag", diag), ("r", r)], {("z", "diag")})
     do = _fused_out(name, out, descs)
     _validity_flag(valid)
     _mask_check(mask, descs["z"])
-    _launch_fused("zd", name, out, do, (z, r, diag, diag), descs["z"], (None, 0.0), mask, valid, reduction_mode)
+    _launch_fused("zd", name, out, do, (z, r, diag, None), descs["z"], (None, 0.0), mask, valid, reduction_mode)
 
 
 # The sparse matrices and the field drivers of the local solvers use the
 # helpers above, so they are imported last.
 # pylint: disable=wrong-import-position
 from taichi.nw._anderson_ls import sym_eigvals_field, sym_lstsq_field  # noqa: E402
+from taichi.nw._linalg_updates import add_abs, clamp_upper, elementwise_max, lincomb  # noqa: E402
+from taichi.nw._linalg_natural_map import box_natural_map_into  # noqa: E402
+from taichi.nw._status_stats import status_stats_into  # noqa: E402
 from taichi.nw._spmv import BSR3Matrix, CSRMatrix, matvec  # noqa: E402
 from taichi.nw._triangular import _triangular_solve_field as triangular_solve_field  # noqa: E402
+
+_LANE_TYPES = _FLOAT_TYPES + (_primitive_types.i32, _primitive_types.i64)
+
+
+def lane_identity(op, dtype):
+    """Return the empty or fully masked lane value in the accumulation dtype."""
+    dtype = _ti_type(dtype)
+    if dtype not in _LANE_TYPES or op not in ("sum", "min", "max", "or"):
+        raise FieldLayoutError("Expected sum/min/max/or and f32/f64/i32/i64")
+    if op == "or" and dtype in _FLOAT_TYPES:
+        raise FieldLayoutError("or requires i32 or i64")
+    if op in ("sum", "or"):
+        return 0
+    if dtype in _FLOAT_TYPES:
+        return _np.inf if op == "min" else -_np.inf
+    info = _np.iinfo(_numpy_type(dtype))
+    return int(info.max if op == "min" else info.min)
+
+
+_LANE_CHUNK = 128
+_LANE_CUDA_TARGET = 32
+_LANE_CUDA_LIMIT = 1 << 18
+_LANE_BANKS = _weakref.WeakKeyDictionary()
+
+
+@_lru_cache(256)
+def _lane_plan(n, cuda):
+    """Workers per lane and (parent count, child count, storage stride) per pass."""
+    width = max(1, -(-n // _LANE_CHUNK))
+    if cuda and width > 1:
+        target = -(-n // _LANE_CUDA_TARGET)
+        width = min(_LANE_CUDA_LIMIT, 1 << (target - 1).bit_length())
+    levels = []
+    children = width
+    stride = 1
+    while children > 1:
+        parents = -(-children // _LANE_CHUNK)
+        levels.append((parents, children, stride))
+        children = parents
+        if not cuda:
+            stride *= _LANE_CHUNK
+    return width, tuple(levels)
+
+
+def _lane_limits(capacity, n, tasks):
+    # Leave headroom for the final i32 grid-stride increment.
+    limit = (1 << 31) - (1 << 24)
+    if capacity * n > limit or tasks > limit:
+        raise OverflowError("Lane storage and worker counts cannot exceed 2**31 - 2**24")
+
+
+def _lane_storage(capacity, n, dtype, width):
+    banks = _LANE_BANKS.setdefault(_impl.get_runtime(), {})
+    key = (capacity, str(dtype))
+    bank = banks.get(key)
+    if bank is not None and bank[0] != n:
+        del banks[key]
+        bank = None
+    if width == 1:
+        return None
+    shape = (capacity + 1, width)
+    if bank is None:
+        bank = banks[key] = (n, _impl.ndarray(dtype, shape=shape))
+    return bank[1]
+
+
+def _byte_span(a):
+    """Half-open byte interval of validated contiguous scalar storage."""
+    if isinstance(a, _FieldView):
+        return a.ptr, a.ptr + a.nbytes
+    if isinstance(a, _ScalarNdarray):
+        start = _impl.get_runtime().prog.get_ndarray_data_ptr_as_int(a.arr)
+        return start, start + _prod(a.shape) * _ti_core.data_type_size(a.dtype)
+    if isinstance(a, _np.ndarray):
+        return a.ctypes.data, a.ctypes.data + a.nbytes
+    start = a.data_ptr()
+    return start, start + a.numel() * a.element_size()
+
+
+@_func
+def _lane_order_bits(bits, dtype: _template()):
+    # Reversing the magnitude bits of negatives gives signed integer order
+    # from -inf through -0 and +0 to +inf. The mapping is its own inverse.
+    sign = _cast(1, _bits_type(dtype)) << _impl.static(8 * _ti_core.data_type_size(dtype) - 1)
+    return (bits ^ ~sign) if bits < 0 else bits
+
+
+@_func
+def _lane_combine(total, v, op: _template(), dtype: _template()):
+    result = total
+    if _impl.static(op == "sum"):
+        result = total + v
+    elif _impl.static(op == "or"):
+        result = total | v
+    elif _impl.static(dtype in _FLOAT_TYPES):
+        # A quiet NaN sorts beyond the winning infinity. Every accumulator
+        # starts at the identity and retains this encoding across passes.
+        left = _lane_order_bits(_bit_cast(total, _bits_type(dtype)), dtype)
+        right = _lane_order_bits(_bit_cast(v, _bits_type(dtype)), dtype)
+        if _abs_bits(v, dtype) > _infinity_bits(dtype):
+            shift = _impl.static(51 if dtype == _primitive_types.f64 else 22)
+            quiet = _infinity_bits(dtype) | (_cast(1, _bits_type(dtype)) << shift)
+            if _impl.static(op == "min"):
+                right = ~quiet
+            else:
+                right = quiet
+        if _impl.static(op == "min"):
+            left = _min(left, right)
+        else:
+            left = _max(left, right)
+        result = _bit_cast(_lane_order_bits(left, dtype), dtype)
+    elif _impl.static(op == "min"):
+        result = _min(total, v)
+    else:
+        result = _max(total, v)
+    return result
+
+
+@_lru_cache(None)
+def _lane_kernel(dtype):
+    @_ViewKernel
+    def reduce_rows(
+        out: _NdarrayType(), x: _NdarrayType(), y: _NdarrayType(),
+        partial: _NdarrayType(), initial: dtype,
+        op: _template(), transform: _template(), rank: _template(),
+        mask: _NdarrayType(), field_mask: _template(), valid: _template(),
+        levels: _template(), lanes: _primitive_types.i32,
+        components: _template(), strided: _template(), y_norm: _template(), strides: _template(),
+        cuda: _template(), width: _template(), tasks: _primitive_types.i32,
+        pass0: _primitive_types.i32, pass1: _primitive_types.i32,
+        pass2: _primitive_types.i32, pass3: _primitive_types.i32,
+    ):
+        # Bare i32 bounds let the CUDA launcher size each grid from the arguments.
+        for task in range(tasks):
+            k = task // width
+            c = task % width
+            if _impl.static(cuda and strided):
+                # Component lanes are the contiguous axis for a scalar AoS basis.
+                k = task % (lanes + y_norm)
+                c = task // (lanes + y_norm)
+            total = initial
+            if _impl.static(_given(valid)):
+                if valid[None] == 0:
+                    continue
+            n = x.shape[_impl.static(1 - strided)]
+            start = c * _LANE_CHUNK
+            count = _min(_LANE_CHUNK, n - start)
+            if _impl.static(cuda):
+                start = c
+                count = n // width + _cast(c < n % width, _primitive_types.i32)
+            for offset in range(count):
+                i = start + offset * _impl.static(width if cuda else 1)
+                if _impl.static(_given(field_mask)):
+                    index = _Vector([i // strides[d] % field_mask.shape[d] for d in range(len(strides))])
+                    if field_mask[index] == 0:
+                        continue
+                elif _impl.static(len(strides) > 0):
+                    if mask[i // components] == 0:
+                        continue
+                v = initial
+                if _impl.static(strided):
+                    if k < lanes:
+                        v = _cast(x[i, k], dtype)
+                else:
+                    if k < lanes:
+                        v = _cast(x[k, i], dtype)
+                if _impl.static(rank == 1):
+                    factor = _cast(y[i], dtype)
+                    if k == lanes:
+                        v = factor
+                    v = v * factor
+                elif _impl.static(rank == 2):
+                    v = v * _cast(y[k, i], dtype)
+                elif _impl.static(transform == "square"):
+                    v = v * v
+                elif _impl.static(transform == "abs"):
+                    if _impl.static(dtype in _FLOAT_TYPES):
+                        v = _bit_cast(_abs_bits(v, dtype), dtype)
+                    else:
+                        v = _abs(v)
+                total = _lane_combine(total, v, op, dtype)
+            if _impl.static(width == 1):
+                out[k] = total
+            else:
+                partial[k, c] = total
+
+        # Parent p owns every child it reads, including the slot it overwrites.
+        bounds = _impl.static((pass0, pass1, pass2, pass3))
+        for level in _impl.static(range(len(levels))):
+            for task in range(bounds[level]):
+                if _impl.static(_given(valid)):
+                    if valid[None] == 0:
+                        continue
+                k = task // levels[level][0]
+                parent = task % levels[level][0]
+                first = parent * _LANE_CHUNK
+                count = _min(_LANE_CHUNK, levels[level][1] - first)
+                if _impl.static(cuda):
+                    first = parent
+                    count = _impl.static(levels[level][1] // levels[level][0])
+                total = initial
+                for j in range(count):
+                    pos = (first + j) * levels[level][2]
+                    if _impl.static(cuda):
+                        pos = first + j * levels[level][0]
+                    total = _lane_combine(total, partial[k, pos], op, dtype)
+                if _impl.static(level == len(levels) - 1):
+                    out[k] = total
+                else:
+                    pos = first * levels[level][2]
+                    partial[k, pos] = total
+
+    return reduce_rows
+
+
+def _lane_array(a):
+    if isinstance(a, _Field):
+        d = _describe(a, _LANE_TYPES, "Expected a scalar lane dtype")
+        view = _view(a, ()) if d.kind == "scalar" else None
+        if view is None:
+            raise FieldLayoutError("Expected contiguous dense scalar storage")
+        return _FieldView(view.ptr, view.nbytes, d.shape, d.dtype), d.dtype
+    arch = _impl.current_cfg().arch
+    if isinstance(a, _np.ndarray):
+        if arch == _ti_core.Arch.cuda or not a.flags.c_contiguous:
+            raise FieldLayoutError("NumPy lanes require contiguous CPU storage")
+    elif isinstance(a, _ScalarNdarray):
+        if a._owner() is not _impl.get_runtime().prog:
+            raise FieldLayoutError("Lane array belongs to another program")
+    elif hasattr(a, "is_contiguous"):
+        import torch
+
+        if not isinstance(a, torch.Tensor):
+            raise FieldLayoutError("Expected a Torch tensor")
+        device = "cuda:0" if arch == _ti_core.Arch.cuda else "cpu"
+        if str(a.device) != device or not a.is_contiguous() or a.requires_grad:
+            raise FieldLayoutError(f"Expected contiguous detached tensor on {device}")
+    else:
+        raise FieldLayoutError("Expected a scalar ndarray, field or tensor")
+    return a, _ti_type(a.dtype)
+
+
+def _lane_operand(a):
+    if isinstance(a, _Field):
+        desc = _describe(a, _LANE_TYPES, "Expected a numeric lane field")
+        view = _view(a, desc.element_shape, scalar_rank=1)
+        if view is None:
+            raise FieldLayoutError("Expected contiguous dense scalar or AoS storage")
+        return view, desc.dtype, desc.shape, desc.element_shape
+    array, dtype = _lane_array(a)
+    return array, dtype, tuple(array.shape), ()
+
+
+def _lane_reshape(a, dtype, shape):
+    """Reinterpret validated contiguous storage without changing its ownership."""
+    if isinstance(a, _FieldView):
+        return _FieldView(a.ptr, a.nbytes, shape, dtype)
+    if tuple(a.shape) == shape:
+        return a
+    if isinstance(a, _ScalarNdarray):
+        ptr = _impl.get_runtime().prog.get_ndarray_data_ptr_as_int(a.arr)
+        return _FieldView(ptr, _prod(shape) * _ti_core.data_type_size(dtype), shape, dtype)
+    return a.reshape(shape)
+
+
+@_lru_cache(None)
+def _rank_kernel(dtype, op):
+    floating = dtype in _FLOAT_TYPES
+    work = dtype
+    if op == "sum":
+        work = _primitive_types.f64 if floating else _primitive_types.i64
+
+    @_ViewKernel
+    def fold(out: _NdarrayType(), rows: _NdarrayType(), ranks: _primitive_types.i32, lanes: _primitive_types.i32):
+        for k in range(lanes):
+            acc = _cast(rows[k], work)
+            for r in range(1, ranks):
+                value = _cast(rows[r * lanes + k], work)
+                if _impl.static(op == "sum"):
+                    if _impl.static(floating):
+                        # CPU preserves order through a flagless f64 add in a
+                        # native call (noinline by default). CUDA also sets
+                        # unsafe-fp-math and f32 FTZ on the body. Current CUDA
+                        # lowering preserves this single runtime f64 add.
+                        acc, unused = _compensated.neumaier_step(acc, _cast(0, work), value)
+                    else:
+                        acc = _cast(_cast(acc, _primitive_types.u64) + _cast(value, _primitive_types.u64), work)
+                elif _impl.static(op == "or"):
+                    acc = acc | value
+                elif _impl.static(floating):
+                    left = _lane_order_bits(_bit_cast(acc, _bits_type(work)), work)
+                    right = _lane_order_bits(_bit_cast(value, _bits_type(work)), work)
+                    if _abs_bits(value, work) > _infinity_bits(work):
+                        acc = value
+                    elif _abs_bits(acc, work) <= _infinity_bits(work):
+                        # The ordered keys distinguish the two zeros, which tie here.
+                        if (_abs_bits(acc, work) | _abs_bits(value, work)) != 0:
+                            if _impl.static(op == "min"):
+                                if right < left:
+                                    acc = value
+                            else:
+                                if right > left:
+                                    acc = value
+                elif _impl.static(op == "min"):
+                    acc = _min(acc, value)
+                else:
+                    acc = _max(acc, value)
+            result = _cast(acc, dtype)
+            if _impl.static(floating):
+                if _abs_bits(result, dtype) > _infinity_bits(dtype):
+                    shift = _impl.static(51 if dtype == _primitive_types.f64 else 22)
+                    result = _bit_cast(_infinity_bits(dtype) | (_cast(1, _bits_type(dtype)) << shift), dtype)
+            out[k] = result
+
+    return fold
+
+
+def _rank_array(a, cuda):
+    from taichi.nw import DeviceBuffer, _c_strides, _cuda_device_info
+
+    if not isinstance(a, DeviceBuffer):
+        return _lane_array(a)
+    if a.dtype not in _LANE_TYPES or a.element_shape or not a.contiguous or not a.ptr:
+        raise FieldLayoutError("Expected contiguous scalar DeviceBuffer")
+    size = _ti_core.data_type_size(a.dtype)
+    if (a.arch != ("cuda" if cuda else "cpu") or a.context != (_cuda_device_info()["context"] if cuda else None)
+            or a.strides != _c_strides(a.shape, size) or a.nbytes != _prod(a.shape) * size or a.ptr % size):
+        raise FieldLayoutError("Incompatible DeviceBuffer layout or context")
+    return _FieldView(a.ptr, a.nbytes, a.shape, a.dtype), a.dtype
+
+
+def fold_ranks_into(out, rows, *, ranks, lanes, op="sum"):
+    """Fold contiguous scalar rows in ascending rank order into out[:lanes].
+
+    Use disjoint lane arrays or live scalar DeviceBuffers. Float sums round
+    once from f64. Extrema retain the earliest tie and all float results
+    canonicalize NaNs. Integer sums wrap. Integers also support bitwise OR.
+    CUDA Torch work must use the legacy default stream.
+
+    Sums match the host rank fold bit for bit except for subnormal flushing. CUDA flushes
+    f32 subnormal inputs and results to zero. For f32 and f64, arm64 CPUs on Linux flush
+    subnormal inputs, partial sums and results to zero, x64 CPUs flush subnormal results, and
+    macOS keeps them. A flushed
+    input keeps its sign; a flushed sum has the sign of the sum of the flushed terms, which can
+    differ from the sign of the unflushed result.
+    """
+    arch = _impl.current_cfg().arch
+    if arch not in (_ti_core.Arch.x64, _ti_core.Arch.arm64, _ti_core.Arch.cuda):
+        raise FieldLayoutError("Rank folds require CPU or CUDA")
+    cuda = arch == _ti_core.Arch.cuda
+    if cuda:
+        from taichi.nw import require_default_cuda_stream
+
+        require_default_cuda_stream()
+    if any(isinstance(n, bool) or not isinstance(n, (int, _np.integer)) for n in (ranks, lanes)):
+        raise FieldLayoutError("Expected integer ranks and lanes")
+    ranks, lanes = int(ranks), int(lanes)
+    count = ranks * lanes
+    if ranks < 1 or not 1 <= lanes <= 128 or count >= 2**31:
+        raise FieldLayoutError("Expected positive ranks, 1..128 lanes and signed i32 extent")
+    if isinstance(out, _np.ndarray) and not out.flags.writeable:
+        raise FieldLayoutError("Expected writable output")
+    out, dtype = _rank_array(out, cuda)
+    rows, source = _rank_array(rows, cuda)
+    if dtype != source or dtype not in _LANE_TYPES:
+        raise FieldLayoutError("Expected matching f32, f64, i32 or i64")
+    if op not in ("sum", "min", "max") and (dtype in _FLOAT_TYPES or op != "or"):
+        raise FieldLayoutError("Unsupported rank fold operation")
+    if tuple(rows.shape) not in ((count,), (ranks, lanes)) or len(out.shape) != 1 or out.shape[0] < lanes:
+        raise FieldLayoutError("Expected R x K rows and 1-D output of length >= K")
+    start, end = _byte_span(out)
+    base, stop = _byte_span(rows)
+    if max(start, base) < min(end, stop):
+        raise FieldLayoutError("Rank output overlaps rows")
+    args = (_FieldView(start, end - start, (lanes,), dtype),
+            _FieldView(base, stop - base, (count,), dtype), ranks, lanes)
+    _launch_array_kernel(_rank_kernel(dtype, op), args, _gc.collect)
+
+
+def reduce_lanes_into(out, x, y=None, *, lanes=None, y_norm=False, op="sum", transform=None, mask=None, valid=None):
+    """Reduce the leading lanes of (capacity, *grid) x into disjoint out.
+
+    Dense scalar, vector and matrix fields use all components in storage order.
+    A scalar grid y paired with a vector field on that grid selects component
+    lanes. Both layouts borrow storage. lanes defaults to capacity and is a
+    runtime count from 1 to min(capacity, 128). y_norm adds y.y at out[lanes].
+    N counts scalar components per lane. Up to 128 use a direct fold.
+    Otherwise CUDA uses T workers per lane, the next power of two at
+    least ceil(N/32), capped at 262144. Worker t visits t, t+T, ... .
+    Each subsequent pass uses P=ceil(T/128) parents, combining children
+    p, p+P, ... in order, then T becomes P. CPU groups are consecutive
+    runs of at most 128 at every level, starting with T = ceil(N/128).
+    Identical inputs give identical bits on the same machine with the same
+    compiled instance (build, backend, operand layout, options and N).
+    Fast math may reassociate or vectorize a worker fold.
+    Capacity times N and worker count above 2**31 - 2**24 raise OverflowError.
+    Changing N replaces scratch and may compile a new instance per worker
+    bucket. Each program caches one bank per capacity and output dtype,
+    shared across lanes and y_norm. At most (capacity + 1) * T slots hold
+    one output scalar each. Serialize
+    submissions sharing scratch and keep inputs alive through completion.
+
+    Pass shared grid or matching basis y for dots, or transform="square" for squared norms
+    and "abs" for extrema. A zero valid flag leaves out unchanged. A shared
+    integer grid mask selects entries across all components. Float extrema
+    propagate any selected NaN and use +inf for empty min and -inf for
+    empty max. Integer extrema use the opposite type limit. Avoid integer
+    overflow in arithmetic and absolute values.
+
+    out accepts a scalar Taichi ndarray, a contiguous dense scalar field,
+    a writable C-contiguous NumPy array on CPU or a contiguous detached
+    Torch tensor on CPU or CUDA device 0 matching the backend. All are 1-D.
+    On CUDA, torch.as_tensor(ti.nw.device_buffer(x)) can wrap disjoint
+    storage. A DeviceBuffer itself or a CUDA array interface alone is refused.
+    """
+    if _impl.current_cfg().arch not in (_ti_core.Arch.x64, _ti_core.Arch.arm64, _ti_core.Arch.cuda):
+        raise FieldLayoutError("Lane reductions require CPU or CUDA")
+    if out is x or out is y or out is mask or isinstance(out, _np.ndarray) and not out.flags.writeable:
+        raise FieldLayoutError("Expected writable disjoint output")
+    basis, dx, shape, element = _lane_operand(x)
+    rank = 0
+    strided = False
+    if y is not None:
+        rhs, dy, ys, ye = _lane_operand(y)
+        strided = len(element) == 1 and not ye and ys == shape
+        if dx != dy or (not strided and (ye != element or ys not in (shape, shape[1:]))):
+            raise FieldLayoutError("Dot operands require matching grid, element shape and dtype")
+        rank = 1 if strided or ys == shape[1:] else 2
+    if not isinstance(y_norm, bool) or (y_norm and rank != 1):
+        raise FieldLayoutError("y_norm requires a shared dot operand")
+    if not shape or (not strided and len(shape) < 2):
+        raise FieldLayoutError("Expected a basis with a nonempty grid shape")
+    capacity, grid, components = (element[0], shape, 1) if strided else (shape[0], shape[1:], _prod(element))
+    n = _prod(grid) * components
+    if lanes is None:
+        lanes = capacity
+    if isinstance(lanes, bool) or not isinstance(lanes, (int, _np.integer)) or not 1 <= lanes <= min(128, capacity):
+        raise FieldLayoutError("Expected 1 to min(capacity, 128) active lanes")
+    lanes = int(lanes)
+    active = lanes + int(y_norm)
+    cuda = not _host_cpu()
+    width, levels = _lane_plan(n, cuda)
+    _lane_limits(capacity, n, active * width)
+    basis = _lane_reshape(basis, dx, (n, capacity) if strided else (capacity, n))
+    rhs = None if not rank else _lane_reshape(rhs, dx, (n,) if rank == 1 else (capacity, n))
+    out, dtype = _lane_array(out)
+    initial = lane_identity(op, dtype)
+    if dx != dtype and (dx, dtype) != (_primitive_types.f32, _primitive_types.f64):
+        raise FieldLayoutError("Only f32 to f64 widening is supported")
+    if len(out.shape) != 1 or out.shape[0] < lanes + y_norm:
+        raise FieldLayoutError("Expected a 1-D output with space for every requested result")
+    allowed = {"sum": (None, "square"), "min": (None, "abs"), "max": (None, "abs"), "or": (None,)}
+    if transform not in allowed[op] or (y is not None and (op != "sum" or transform is not None)):
+        raise FieldLayoutError("Incompatible transform or dot operand")
+    field_mask = None
+    array_mask = None
+    strides = ()
+    if mask is not None:
+        if isinstance(mask, _Field):
+            dm = _describe(mask, _MASK_TYPES + (_primitive_types.i64,), "Expected integer mask")
+            if dm.kind != "scalar" or dm.shape != grid or any(dm.offset):
+                raise FieldLayoutError("Expected zero-based scalar mask on the operand grid")
+            view = _view(mask, (), scalar_rank=1)
+            if view is None:
+                field_mask = mask
+                strides = tuple(components * _prod(grid[d + 1:]) for d in range(len(grid)))
+            else:
+                array_mask = view
+                strides = (components,)
+        else:
+            array, dm = _lane_array(mask)
+            if tuple(array.shape) != grid or dm not in _MASK_TYPES + (_primitive_types.i64,):
+                raise FieldLayoutError("Expected integer array mask on the operand grid")
+            array_mask = _lane_reshape(array, dm, (_prod(grid),))
+            strides = (components,)
+    _validity_flag(valid)
+    left, right = _byte_span(out)
+    flag = _view(valid, (), scalar_rank=0) if valid is not None else None
+    for operand in (basis, rhs, array_mask, flag):
+        if operand is not None:
+            begin, end = _byte_span(operand)
+            if max(begin, left) < min(end, right):
+                raise FieldLayoutError("Lane output overlaps input storage")
+    partial = _lane_storage(capacity, n, dtype, width)
+    # Four fan-in-128 passes cover every signed 32-bit CPU extent.
+    bounds = [active * parents for parents, _, _ in levels]
+    bounds.extend([None] * (4 - len(bounds)))
+    args = (
+        out, basis, rhs, partial, initial,
+        op, transform, rank, array_mask, field_mask, valid, tuple(levels),
+        lanes, components, strided, int(y_norm), strides, cuda, width, active * width, *bounds,
+    )
+    _launch_array_kernel(_lane_kernel(dtype), args, _gc.collect)
+
 
 __all__ = [
     "BSR3Matrix",
     "CSRMatrix",
     "FieldDescriptor",
     "FieldLayoutError",
+    "add_abs",
     "axpby",
     "axpy",
+    "box_natural_map_into",
     "check_finite_into",
+    "clamp_upper",
     "copy",
     "describe",
     "dot_into",
+    "elementwise_max",
     "fill",
+    "fold_ranks_into",
+    "lane_identity",
+    "lincomb",
     "matvec",
     "max_abs_into",
     "mul_and_dot_into",
     "multi_dot_into",
     "norm_into",
     "norm_sq_into",
+    "reduce_lanes_into",
     "scale",
+    "status_stats_into",
     "sym_eigvals_field",
     "sym_lstsq_field",
     "triangular_solve_field",

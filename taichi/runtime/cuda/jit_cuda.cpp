@@ -130,10 +130,13 @@ std::string cuda_mattrs() {
 }
 
 std::string JITSessionCUDA::ptx_stamp() const {
-  constexpr int kCudaPtxCodegenVersion = 1;
-  return fmt::format("{}:{}:{}:{}:{}", kCudaPtxCodegenVersion,
-                     CUDAContext::get_instance().get_mcpu(), cuda_mattrs(),
-                     config_.fast_math, LLVM_VERSION_STRING);
+  // Version 2: loop unrolling on by default, and the pipeline switches in the
+  // stamp.
+  constexpr int kCudaPtxCodegenVersion = 2;
+  auto &context = CUDAContext::get_instance();
+  return fmt::format("{}:{}:{}:{}:{}:{}", kCudaPtxCodegenVersion,
+                     context.get_mcpu(), cuda_mattrs(), config_.fast_math,
+                     context.pipeline_key(), LLVM_VERSION_STRING);
 }
 
 std::string convert(std::string new_name) {
@@ -273,12 +276,19 @@ std::string JITSessionCUDA::compile_module_to_ptx(
   llvm::CGSCCAnalysisManager CGAM;
   llvm::ModuleAnalysisManager MAM;
 
-  // Create the new pass builder
+  // Create the new pass builder. Loop unrolling is on: a non-static
+  // `for i in range(n)` over a local vector or matrix indexes a local array
+  // with the loop variable, and only a fully unrolled loop lets that array be
+  // promoted to registers; rolled, it lives in per-thread local memory. The
+  // native bodies of ti.nw mark each loop for full unrolling or to stay
+  // rolled (nw_tensor_ops.h), so this switch does not change them.
+  // TI_NW_CUDA_LOOP_UNROLL and TI_NW_CUDA_SLP override the two switches for
+  // measurement; both enter the cache keys.
   llvm::PipelineTuningOptions PTO;
   PTO.LoopInterleaving = false;
   PTO.LoopVectorization = false;
-  PTO.SLPVectorization = true;
-  PTO.LoopUnrolling = false;
+  PTO.SLPVectorization = CUDAContext::get_instance().slp_vectorize();
+  PTO.LoopUnrolling = CUDAContext::get_instance().loop_unroll();
   PTO.ForgetAllSCEVInLoopUnroll = true;
 
   llvm::PassBuilder PB(target_machine.get(), PTO);

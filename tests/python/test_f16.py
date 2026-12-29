@@ -1,3 +1,4 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 import math
 
 import numpy as np
@@ -405,3 +406,48 @@ def test_half2_vectorize():
     ti.sync()
 
     assert (table.grad.to_numpy() == 64).all()
+
+
+@pytest.mark.sm70
+@test_utils.test(arch=[ti.cpu, ti.cuda])
+def test_bit_cast_f16():
+    bits = ti.field(ti.i32, shape=2)
+    values = ti.field(ti.f32, shape=2)
+
+    @ti.kernel
+    def foo(a: ti.f16, b: ti.u16):
+        bits[0] = ti.bit_cast(ti.cast(1.5, ti.f16), ti.u16)
+        bits[1] = ti.bit_cast(a, ti.u16)
+        values[0] = ti.bit_cast(ti.cast(0x3E00, ti.u16), ti.f16)
+        values[1] = ti.bit_cast(b, ti.f16)
+
+    foo(1.5, 0x3E00)
+    assert bits.to_numpy().tolist() == [0x3E00, 0x3E00]
+    assert values.to_numpy().tolist() == [1.5, 1.5]
+
+
+@pytest.mark.sm70
+@test_utils.test(arch=[ti.cpu, ti.cuda], default_fp=ti.f16)
+def test_isnan_isinf_f16():
+    data = np.array([np.nan, -np.nan, np.inf, -np.inf, 1, -1, 0, 65504], dtype=np.float16)
+    n = len(data)
+    x = ti.field(ti.f16, shape=n)
+    v = ti.Vector.field(n, ti.f16, shape=())
+    scalar_nan, scalar_inf, vector_nan, vector_inf = [ti.field(ti.i32, shape=n) for _ in range(4)]
+
+    @ti.kernel
+    def foo():
+        for i in x:
+            scalar_nan[i] = ti.math.isnan(x[i])
+            scalar_inf[i] = ti.math.isinf(x[i])
+        nans, infs = ti.math.isnan(v[None]), ti.math.isinf(v[None])
+        for k in ti.static(range(n)):
+            vector_nan[k] = nans[k]
+            vector_inf[k] = infs[k]
+
+    x.from_numpy(data)
+    v.from_numpy(data)
+    foo()
+    for nans, infs in ((scalar_nan, scalar_inf), (vector_nan, vector_inf)):
+        assert nans.to_numpy().tolist() == np.isnan(data).astype(int).tolist()
+        assert infs.to_numpy().tolist() == np.isinf(data).astype(int).tolist()

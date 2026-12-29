@@ -206,14 +206,21 @@ class TI_DLL_EXPORT Program {
   SNodeTree *add_snode_tree(std::unique_ptr<SNode> root, bool compile_only);
 
   /**
-   * Allocates a SNode tree id for a new SNode tree
+   * The id of the next SNode tree: that of a destroyed tree if there is any,
+   * otherwise the size of `snode_trees_`.
    *
-   * @return The SNode tree id allocated
-   *
-   * Returns and consumes a free SNode tree id if there is any,
-   * Otherwise returns the size of `snode_trees_`
+   * Does not take the id. `add_snode_tree` does, once the tree exists.
    */
-  int allocate_snode_tree_id();
+  int next_snode_tree_id() const;
+
+  /**
+   * Raises an error when the backend cannot hold one more SNode tree.
+   *
+   * The LLVM runtime has room for `kMaxNumSnodeTreesLlvm` live trees; other
+   * backends pass. Changes nothing, so the caller can destroy a tree and try
+   * again. `add_snode_tree` calls it, too late for the caller to keep the root.
+   */
+  void check_snode_tree_limit() const;
   int64 field_tree_generation(const Expr &expr) const;
 
   /**
@@ -294,6 +301,10 @@ class TI_DLL_EXPORT Program {
       const std::string &layout);
 
   void delete_ndarray(Ndarray *ndarray);
+
+  // True when ndarray is a live ndarray created by this unfinalized program.
+  // Compares the address only, so a deleted or foreign handle is safe to pass.
+  bool owns_ndarray(const Ndarray *ndarray) const;
 
   void delete_argpack(ArgPack *argpack);
 

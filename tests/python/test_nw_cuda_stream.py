@@ -151,6 +151,59 @@ def _calibrate(write):
         reps *= 2
 
 
+def test_sparse_chain_returns_before_stream_completion(driver):
+    from tests.python.test_nw_sparse_spgemm import _single
+
+    if os.environ.get("CUDA_LAUNCH_BLOCKING") == "1":
+        pytest.skip("CUDA launches are synchronous")
+    scratch = ti.field(ti.u32, shape=2**18)
+
+    @ti.kernel
+    def delay(r: ti.i32, reps: ti.i32):
+        for i in scratch:
+            scratch[i] = _delay(i, r, reps)
+
+    reps = _calibrate(delay)
+    block = ti.ndarray(ti.f32, shape=(1, 1, 1))
+    src = ti.ndarray(ti.f32, shape=1)
+    slot = ti.ndarray(ti.i32, shape=1)
+    product = _single()
+    status = product["status"]
+    src[0] = 3
+    slot[0] = 0
+
+    def fill():
+        ti.nw.sparse.csr_to_bsr_values_into(block, src, slot, status, local_shape=(1, 1))
+        ti.nw.sparse.assemble_csr_values_into(
+            block, src, slot, None, status, local_shape=(1, 1), add=True, chain=True
+        )
+        ti.nw.sparse.spgemm_values_into(**product, chain=True)
+
+    fill()
+    ti.sync()
+    event = _P()
+    stream = ti.nw.cuda_stream()
+    record = _checked(driver, "cuEventRecord", _P, _P)
+    _checked(driver, "cuEventCreate", ct.POINTER(_P), ct.c_uint)(ct.byref(event), 2)
+    try:
+        # A stream wait inside any launch completes the preceding event.
+        for attempt in range(3):
+            delay(attempt, reps)
+            record(event, stream)
+            fill()
+            result = driver.cuEventQuery(event)
+            ti.sync()
+            assert result in (0, 600)
+            if result == 600:  # CUDA_ERROR_NOT_READY
+                break
+        else:
+            pytest.fail("no preceding CUDA event remained pending after the sparse calls")
+        assert driver.cuEventQuery(event) == 0
+        assert status[None] == 0 and block[0, 0, 0] == 6 and product["out"][0] == 6
+    finally:
+        _checked(driver, "cuEventDestroy_v2", _P)(event)
+
+
 def _check_order(driver, bad, run):
     shared = ti.nw.cuda_stream()
     assert shared == 0
@@ -265,3 +318,58 @@ def test_stream_order_cufft(driver):
                 check(r)
 
         _check_order(driver, bad, run)
+
+
+@pytest.mark.parametrize("name", ["float32", "float64", "int32", "int64"])
+def test_torch_lane_order(cuda, name):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("Torch CUDA unavailable")
+    ti.nw.require_default_cuda_stream()
+    n = 2**20
+    scratch = ti.field(ti.u32, shape=n)
+
+    @ti.kernel
+    def delay(r: ti.i32, reps: ti.i32):
+        for i in range(n):
+            scratch[i] = _delay(i, r, reps)
+
+    @ti.kernel
+    def write(a: ti.types.ndarray(), r: ti.i32):
+        for i in range(n):
+            a[i] = r
+
+    reps = _calibrate(delay)
+    with torch.cuda.stream(torch.cuda.default_stream(0)):
+        assert torch.cuda.current_stream().cuda_stream == ti.nw.cuda_stream()
+        a = torch.empty(n, device="cuda:0", dtype=getattr(torch, name))
+        out = a.new_empty(1)
+        x = a.view(1, n)
+        event = torch.cuda.Event()
+        event.record()
+        write(a, 0)
+        ti.nw.linalg.reduce_lanes_into(out, x)
+        ti.sync()
+        for r in range(1, 4):
+            delay(r, reps)
+            event.record()
+            write(a, r)
+            ti.nw.linalg.reduce_lanes_into(out, x)
+            pending = not event.query()
+            observed = out[:1].clone()
+            assert observed.item() == n * r
+            if pending:
+                break
+        else:
+            pytest.fail("Both launches returned only after the preceding event completed")
+
+        owner = ti.ndarray(dtype=getattr(ti, {"float32": "f32", "float64": "f64",
+                                            "int32": "i32", "int64": "i64"}[name]), shape=2)
+        buf = ti.nw.device_buffer(owner)
+        assert torch.as_tensor(buf, device="cuda:0").data_ptr() == buf.ptr
+
+
+def test_default_stream_guard(monkeypatch):
+    monkeypatch.setattr(ti.nw, "cuda_stream", lambda: 17)
+    with pytest.raises(TaichiRuntimeError, match="legacy default"):
+        ti.nw.require_default_cuda_stream()

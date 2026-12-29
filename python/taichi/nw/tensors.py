@@ -42,11 +42,18 @@ entry ``2 e_ij``) or Mandel (``SymT2``, shear entry ``sqrt(2) e_ij``). A flat
 T4 storage.
 
 ``tensor4_transform`` and ``tensor4_transform_add`` run natively (see
-:mod:`taichi.nw`), and ``tensor4_mode2(..., native=True)`` calls a native
-body; every other operation is a short inline Taichi function:
+:mod:`taichi.nw`). An operation with the keyword ``native`` has a native body
+and an inline form, which is the default; except for ``tensor4_mode2`` the
+body is generated from the inline form. Every other operation is a short
+inline Taichi function. The inline forms are
 straight-line code whose index pattern is fixed by the static shapes of its
-operands (``lode_angle`` alone branches, on a zero deviator). Inline helpers
-that are not ``ti.func`` copy each operand into a fresh local first, take
+operands (``lode_angle`` alone branches, on a zero deviator).
+
+Operations that report a status return an i32 alongside their result.
+The shared codes are STATUS_OK (0), STATUS_NONFINITE (2) and, for
+inverse3_det, STATUS_SINGULAR (19). A status never stops the kernel.
+Inline helpers that are not ``ti.func`` copy each operand into a fresh
+local first, take
 their dtype from it and raise ``TaichiTypeError`` for a wrong shape, a
 non-float dtype or operands of two dtypes, when the kernel is
 compiled.
@@ -64,7 +71,8 @@ from taichi.lang.matrix import MatrixType as _MatrixType
 from taichi.lang.matrix import make_matrix as _make_matrix
 from taichi.lang.util import cook_dtype as _cook_dtype
 from taichi.lang.util import taichi_scope as _taichi_scope
-from taichi.nw import _native
+from taichi.nw import _native, _native_table
+from taichi.nw._status import STATUS_NONFINITE, STATUS_OK, STATUS_SINGULAR
 from taichi.types import primitive_types as _primitive_types
 
 _SQRT2 = _math.sqrt(2.0)
@@ -481,8 +489,34 @@ def _mode_product(C, B, leg, dt):
     return _make_matrix(rows, dt)
 
 
+def _generated(name, public, dt, native, operands):
+    # The result of the generated native body ``name`` where ``native`` asks for it, else None.
+    if not _native.use_native(name, dt, native, "ti.nw.tensors." + public):
+        return None
+    (out,) = _native.insert(name, operands, "ti.nw.tensors." + public)
+    return out
+
+
+_NATIVE_NOTE = """
+
+    ``native=True`` inserts one native statement with the same arithmetic in
+    the same order instead of the straight-line code, on the x64, arm64 and
+    CUDA backends only and not in differentiated kernels; ``native="auto"``
+    takes the form the route table names for the backend. Without
+    ``fast_math`` the two forms return the same bits, in f32 on CUDA the same
+    values to rounding.
+    """
+
+
+def _with_native_note(function):
+    if function.__doc__ is not None:
+        function.__doc__ = function.__doc__.rstrip() + _NATIVE_NOTE
+    return function
+
+
 @_taichi_scope
-def tensor4_apply(C, X):
+@_with_native_note
+def tensor4_apply(C, X, *, native=False):
     """Fourth-order tensor applied to a second-order tensor: ``Y[i,j] = C[i,j,k,l] X[k,l]``.
 
     * ``C`` a 6x6 ``T4_6`` (Mandel) and ``X`` a ``SymT2``: the matrix product
@@ -503,21 +537,33 @@ def tensor4_apply(C, X):
     if shape == _T4_6_SHAPE:
         X, _, dt_x = _operand("tensor4_apply", "X", X, (_SYMT2_SHAPE,))
         dt = _common_dtype("tensor4_apply", dt_c, dt_x)
+        out = _generated("tensor4_apply_6x6", "tensor4_apply", dt, native, (C, X))
+        if out is not None:
+            return out
         return _make_matrix([_sum([_at(C, a, b) * _at(X, b) for b in range(6)]) for a in range(6)], dt)
     if shape == _T4_6X9_SHAPE:
         X, _, dt_x = _operand("tensor4_apply", "X", X, (_MATRIX3_SHAPE,))
         dt = _common_dtype("tensor4_apply", dt_c, dt_x)
+        out = _generated("tensor4_apply_6x9", "tensor4_apply", dt, native, (C, X))
+        if out is not None:
+            return out
         return _make_matrix(
             [_sum([_at(C, a, 3 * k + l) * _at(X, k, l) for k in range(3) for l in range(3)]) for a in range(6)], dt
         )
     if shape == _T4_9X6_SHAPE:
         X, _, dt_x = _operand("tensor4_apply", "X", X, (_SYMT2_SHAPE,))
         dt = _common_dtype("tensor4_apply", dt_c, dt_x)
+        out = _generated("tensor4_apply_9x6", "tensor4_apply", dt, native, (C, X))
+        if out is not None:
+            return out
         return _make_matrix(
             [[_sum([_at(C, 3 * i + j, b) * _at(X, b) for b in range(6)]) for j in range(3)] for i in range(3)], dt
         )
     X, _, dt_x = _operand("tensor4_apply", "X", X, (_MATRIX3_SHAPE,))
     dt = _common_dtype("tensor4_apply", dt_c, dt_x)
+    out = _generated("tensor4_apply_9x9", "tensor4_apply", dt, native, (C, X))
+    if out is not None:
+        return out
     return _make_matrix(
         [
             [_sum([_at(C, 3 * i + j, 3 * k + l) * _at(X, k, l) for k in range(3) for l in range(3)]) for j in range(3)]
@@ -528,7 +574,8 @@ def tensor4_apply(C, X):
 
 
 @_taichi_scope
-def tensor4_apply_left(X, C):
+@_with_native_note
+def tensor4_apply_left(X, C, *, native=False):
     """Second-order tensor contracted with the first pair of a ``T4``: ``Y[k,l] = X[i,j] C[i,j,k,l]``.
 
     ``X`` is 3x3 and ``C`` a 9x9 ``T4``; ``Y`` is 3x3. Equals
@@ -537,6 +584,9 @@ def tensor4_apply_left(X, C):
     X, _, dt_x = _operand("tensor4_apply_left", "X", X, (_MATRIX3_SHAPE,))
     C, _, dt_c = _operand("tensor4_apply_left", "C", C, (_T4_SHAPE,))
     dt = _common_dtype("tensor4_apply_left", dt_x, dt_c)
+    out = _generated("tensor4_apply_left", "tensor4_apply_left", dt, native, (X, C))
+    if out is not None:
+        return out
     return _make_matrix(
         [
             [_sum([_at(X, i, j) * _at(C, 3 * i + j, 3 * k + l) for i in range(3) for j in range(3)]) for l in range(3)]
@@ -547,7 +597,8 @@ def tensor4_apply_left(X, C):
 
 
 @_taichi_scope
-def tensor4_compose(C, D):
+@_with_native_note
+def tensor4_compose(C, D, *, native=False):
     """Composition of two fourth-order tensors: ``E[i,j,m,n] = C[i,j,k,l] D[k,l,m,n]``.
 
     Both ``T4_6`` (6x6 Mandel): the matrix product ``C D``, a ``T4_6``. Both
@@ -557,6 +608,9 @@ def tensor4_compose(C, D):
     C, shape_c, dt_c = _operand("tensor4_compose", "C", C, (_T4_6_SHAPE, _T4_SHAPE))
     D, _, dt_d = _operand("tensor4_compose", "D", D, (shape_c,))
     dt = _common_dtype("tensor4_compose", dt_c, dt_d)
+    out = _generated(f"tensor4_compose_{shape_c[0]}x{shape_c[0]}", "tensor4_compose", dt, native, (C, D))
+    if out is not None:
+        return out
     return _matmul(C, D, shape_c[0], dt)
 
 
@@ -620,7 +674,8 @@ def dev_projector_mandel(dtype):
 
 
 @_taichi_scope
-def acoustic(C, n):
+@_with_native_note
+def acoustic(C, n, *, native=False):
     """Acoustic tensor ``Q[i,k] = n[j] C[i,j,k,l] n[l]`` of a ``T4_6`` and a direction.
 
     ``C`` is a 6x6 Mandel operator, read as its minor-symmetric tensor
@@ -630,6 +685,9 @@ def acoustic(C, n):
     C, _, dt_c = _operand("acoustic", "C", C, (_T4_6_SHAPE,))
     n, _, dt_n = _operand("acoustic", "n", n, (_VECTOR3_SHAPE,))
     dt = _common_dtype("acoustic", dt_c, dt_n)
+    out = _generated("acoustic", "acoustic", dt, native, (C, n))
+    if out is not None:
+        return out
     rows = []
     for i in range(3):
         row = []
@@ -647,7 +705,8 @@ def acoustic(C, n):
 
 
 @_taichi_scope
-def tensor4_mode(C, B, leg):
+@_with_native_note
+def tensor4_mode(C, B, leg, *, native=False):
     """Product of a ``T4`` and a 3x3 matrix on one leg.
 
     ``leg`` is a Python int (a compile-time constant):
@@ -665,6 +724,11 @@ def tensor4_mode(C, B, leg):
     C, _, dt_c = _operand("tensor4_mode", "C", C, (_T4_SHAPE,))
     B, _, dt_b = _operand("tensor4_mode", "B", B, (_MATRIX3_SHAPE,))
     dt = _common_dtype("tensor4_mode", dt_c, dt_b)
+    if native is not False:
+        leg = _native_table.canonical(leg, (0, 1, 2, 3))
+        out = _generated(f"tensor4_mode_{leg}", "tensor4_mode", dt, native, (C, B))
+        if out is not None:
+            return out
     return _mode_product(C, B, leg, dt)
 
 
@@ -733,24 +797,32 @@ def mandel_to_voigt_gamma(C6):
 
 
 @_taichi_scope
-def voigt_to_mandel(C6):
+@_with_native_note
+def voigt_to_mandel(C6, *, native=False):
     """``T4_6`` of a 6x6 ``voigt`` matrix: ``C_M[a,b] = (s_a / s_b) C6[a,b]``.
 
     The ``voigt`` matrix maps tensorial strain (shear entries e_ij) to tensorial stress.
     No symmetry is checked or imposed.
     """
     C6, _, dt = _operand("voigt_to_mandel", "C6", C6, (_T4_6_SHAPE,))
+    out = _generated("voigt_to_mandel", "voigt_to_mandel", dt, native, (C6,))
+    if out is not None:
+        return out
     return _scaled_6x6(C6, dt, lambda a, b: _shear_scale(a) / _shear_scale(b))
 
 
 @_taichi_scope
-def mandel_to_voigt(C6):
+@_with_native_note
+def mandel_to_voigt(C6, *, native=False):
     """6x6 ``voigt`` matrix of a ``T4_6``: ``C6[a,b] = (s_b / s_a) C_M[a,b]``.
 
     The ``voigt`` matrix maps tensorial strain (shear entries e_ij) to tensorial stress.
     No symmetry is checked or imposed.
     """
     C6, _, dt = _operand("mandel_to_voigt", "C6", C6, (_T4_6_SHAPE,))
+    out = _generated("mandel_to_voigt", "mandel_to_voigt", dt, native, (C6,))
+    if out is not None:
+        return out
     return _scaled_6x6(C6, dt, lambda a, b: _shear_scale(b) / _shear_scale(a))
 
 
@@ -955,6 +1027,25 @@ def _j2_j3(s):
     return _make_matrix([j2, j3], dt)
 
 
+def _high_scale(dt):
+    return _const(dt, 2.0**125 if dt == _primitive_types.f32 else 2.0**1021)
+
+
+def _safe_ratio(x, scale, dt, reciprocal=False):
+    """``x / scale`` with a reciprocal that is never subnormal: both are divided by 8 above the threshold.
+
+    ``fast_math`` lets the compiler merge the factor of ``x`` into an explicit reciprocal, which
+    undoes this for ``reciprocal=True``.
+    """
+    high = scale > _high_scale(dt)
+    eighth = _const(dt, 0.125)
+    divisor = _local(_ops.select(high, scale * eighth, scale))
+    numerator = x * _ops.select(high, eighth, _const(dt, 1.0))
+    if reciprocal:
+        return numerator * (_const(dt, 1.0) / divisor)
+    return numerator / divisor
+
+
 @_func
 def _lode_angle(A):
     dt = _element_type(A)
@@ -971,7 +1062,7 @@ def _lode_angle(A):
         # With the deviator scaled to largest entry 1, its J2 is at least 3/4
         # and no product overflows or underflows. A NaN or infinite entry
         # makes the scaled deviator, and so the cosine, NaN.
-        j = _j2_j3(s / m)
+        j = _j2_j3(_safe_ratio(s, m, dt))
         c = _const(dt, _LODE_FACTOR) * j[1] / (j[0] * _ops.sqrt(j[0]))
         # Clamped by comparisons, which leave a NaN cosine as it is.
         if c > _const(dt, 1.0):
@@ -1041,8 +1132,262 @@ def lode_angle(A):
     return _lode_angle(A)
 
 
+def _local(value):
+    # An intermediate used several times becomes one local variable.
+    return _impl.expr_init(value)
+
+
+def _scalar_operand(name, what, value, dt):
+    """A scalar of dtype ``dt``: a Python number as a constant, else a local copy.
+
+    Raises TaichiTypeError for a bool, a tensor or a scalar of another dtype.
+    """
+    if isinstance(value, bool):
+        raise _TaichiTypeError(f"ti.nw.tensors.{name}: {what} must be a scalar of {dt}, got {value!r}")
+    if isinstance(value, (int, float)):
+        return _const(dt, float(value))
+    expr = _Expr(value)
+    if expr.is_tensor():
+        raise _TaichiTypeError(
+            f"ti.nw.tensors.{name}: {what} must be a scalar of {dt}, got shape {tuple(expr.get_shape())}"
+        )
+    if expr.element_type() != dt:
+        raise _TaichiTypeError(f"ti.nw.tensors.{name}: operands mix element types {dt} and {expr.element_type()}")
+    return _local(expr)
+
+
+def _nonfinite_scalar(value, dt):
+    """Test exponent bits even when fast math can eliminate NaN comparisons."""
+    if dt == _primitive_types.f32:
+        itype, bits = _primitive_types.i32, 0x7F800000
+    else:
+        itype, bits = _primitive_types.i64, 0x7FF0000000000000
+    mask = _Expr(bits, dtype=itype)
+    return _ops.bit_and(_ops.bit_cast(value, itype), mask) == mask
+
+
+def _nonfinite_status(A, dt, det=None):
+    """Return STATUS_NONFINITE for a nonfinite entry or supplied determinant."""
+    bad = None
+    for i in range(3):
+        for j in range(3):
+            hit = _nonfinite_scalar(_at(A, i, j), dt)
+            bad = hit if bad is None else bad | hit
+    if det is not None:
+        bad = bad | (_nonfinite_scalar(det, dt))
+    i32 = _primitive_types.i32
+    return _local(_ops.select(bad, _Expr(STATUS_NONFINITE, dtype=i32), _Expr(STATUS_OK, dtype=i32)))
+
+
+def _two_point_kinematics(name, F, S, G):
+    F, _, dt_f = _operand(name, "F", F, (_MATRIX3_SHAPE,))
+    S, _, dt_s = _operand(name, "S", S, (_MATRIX3_SHAPE,))
+    G, _, dt_g = _operand(name, "grad_v", G, (_MATRIX3_SHAPE,))
+    return F, S, G, (dt_f, dt_s, dt_g)
+
+
+def _ft_times(F, G, dt):
+    # H[i, j] = F[k, i] G[k, j]: F^T G.
+    return _local(
+        _make_matrix([[_sum([_at(F, k, i) * _at(G, k, j) for k in range(3)]) for j in range(3)] for i in range(3)], dt)
+    )
+
+
+def _sym_half(H, dt):
+    # dE = (H + H^T) / 2; the diagonal is H's own.
+    half = _const(dt, 0.5)
+    return _local(
+        _make_matrix(
+            [[_at(H, i, i) if i == j else half * (_at(H, i, j) + _at(H, j, i)) for j in range(3)] for i in range(3)],
+            dt,
+        )
+    )
+
+
+def _pk1_increment(F, S, G, dS, dt):
+    # dP[i, j] = G[i, k] S[k, j] + F[i, k] dS[k, j], one sum per entry.
+    return _local(
+        _make_matrix(
+            [
+                [
+                    _sum(
+                        [_at(G, i, k) * _at(S, k, j) for k in range(3)]
+                        + [_at(F, i, k) * _at(dS, k, j) for k in range(3)]
+                    )
+                    for j in range(3)
+                ]
+                for i in range(3)
+            ],
+            dt,
+        )
+    )
+
+
+@_taichi_scope
+@_with_native_note
+def two_point_tangent_apply(F, S, C, grad_v, *, native=False):
+    """``(dP, status)``: the first Piola-Kirchhoff increment ``dP = grad_v S + F (C : dE)``, ``dE = sym(F^T grad_v)``.
+
+    The action of the two-point tangent ``A = dP/dF`` of ``P = F S(E)`` on
+    ``grad_v``, computed without forming ``A`` (81 entries). Operands:
+
+    * ``F``: 3x3 deformation gradient, ``F[i, J] = d x_i / d X_J``.
+    * ``S``: 3x3 second Piola-Kirchhoff stress, used as given (all nine
+      entries are read); ``dP`` is the derivative of ``F S`` only for a
+      symmetric ``S``.
+    * ``C``: the material tangent ``dS/dE``, in one of two layouts chosen
+      by its static shape:
+
+      - 6x6 ``T4_6`` (Mandel, order ``MANDEL_PAIRS``: ``xx, yy, zz, xy, xz,
+        yz``, shear rows and columns scaled by ``sqrt(2)``, so
+        ``C6[a, b] = s_a s_b C[p_a, q_a, p_b, q_b]`` with ``s = 1`` for a
+        normal pair and ``sqrt(2)`` for a shear pair): the convention of
+        :func:`tensor4_apply` and :func:`mandel_to_t4`. A Voigt layout is
+        converted once with :func:`voigt_to_mandel` (tensorial strain) or
+        :func:`voigt_gamma_to_mandel` (engineering strain). ``C6`` need not
+        be symmetric.
+      - 9x9 ``T4`` storage, ``C[3i + j, 3k + l] = C[i, j, k, l]``, with no
+        symmetry assumed.
+
+    * ``grad_v``: 3x3 reference gradient of the direction,
+      ``grad_v[i, J] = d v_i / d X_J``, the layout of ``F``.
+
+    All operands share one dtype, f32 or f64; the arithmetic is in that
+    dtype. With ``H[i, j] = F[k, i] grad_v[k, j]`` (``H = F^T grad_v``,
+    summation over repeated indices) and ``dE[i, j] = (H[i, j] + H[j, i]) / 2``:
+
+    * Mandel ``C``: ``e[a] = s_a dE[p_a, q_a]`` (computed as ``H[p, p]`` for a
+      normal pair and ``(H[p, q] + H[q, p]) / sqrt(2)`` for a shear pair),
+      ``t[a] = C6[a, b] e[b]``, ``dS[p_a, q_a] = dS[q_a, p_a] = t[a] / s_a``.
+      This is ``dS[i, j] = C[i, j, k, l] dE[k, l]`` for the minor-symmetric
+      tensor ``C[i, j, k, l] = C6[a(i, j), b(k, l)] / (s_a s_b)``.
+    * T4 ``C``: ``dS[i, j] = C[3i + j, 3k + l] dE[k, l]``, all 81 products
+      (``dS`` is symmetric only if ``C`` is symmetric in ``i, j``).
+
+    Then ``dP[i, j] = grad_v[i, k] S[k, j] + F[i, k] dS[k, j]``, each entry
+    one sum of the six products in that order.
+
+    ``status`` (i32) is ``STATUS_NONFINITE`` when an entry of ``dP`` is
+    infinite or NaN (non-finite input that reaches ``dP``, or overflow) and
+    ``STATUS_OK`` otherwise; the test reads exponent bits, so it holds under
+    fast math. ``dP`` is returned as computed either way and nothing is
+    clamped. ``status`` is computed from ``dP`` alone.
+
+    The caller keeps ``F``, ``S`` and ``C`` of each point from its stress
+    update; between calls of a matrix-free product only ``grad_v`` changes.
+    Wrong shapes, non-float dtypes or mixed dtypes raise TaichiTypeError
+    when the kernel is compiled.
+    """
+    name = "two_point_tangent_apply"
+    F, S, G, dts = _two_point_kinematics(name, F, S, grad_v)
+    C, shape, dt_c = _operand(name, "C", C, (_T4_6_SHAPE, _T4_SHAPE))
+    dt = _common_dtype(name, *dts, dt_c)
+    body = f"{name}_{shape[0]}x{shape[1]}"
+    if _native.use_native(body, dt, native, "ti.nw.tensors." + name):
+        return tuple(_native.insert(body, (F, S, C, G), "ti.nw.tensors." + name))
+    H = _ft_times(F, G, dt)
+    if shape == _T4_6_SHAPE:
+        r = _const(dt, _INV_SQRT2)
+        e = _local(
+            _make_matrix(
+                [_at(H, p, q) if p == q else r * (_at(H, p, q) + _at(H, q, p)) for p, q in MANDEL_PAIRS],
+                dt,
+            )
+        )
+        t = _local(_make_matrix([_sum([_at(C, a, b) * _at(e, b) for b in range(6)]) for a in range(6)], dt))
+        dS = _local(
+            _make_matrix(
+                [
+                    [_at(t, _MANDEL_INDEX[(i, j)]) if i == j else r * _at(t, _MANDEL_INDEX[(i, j)]) for j in range(3)]
+                    for i in range(3)
+                ],
+                dt,
+            )
+        )
+    else:
+        dE = _sym_half(H, dt)
+        dS = _local(
+            _make_matrix(
+                [
+                    [
+                        _sum([_at(C, 3 * i + j, 3 * k + l) * _at(dE, k, l) for k in range(3) for l in range(3)])
+                        for j in range(3)
+                    ]
+                    for i in range(3)
+                ],
+                dt,
+            )
+        )
+    dP = _pk1_increment(F, S, G, dS, dt)
+    return dP, _nonfinite_status(dP, dt)
+
+
+@_taichi_scope
+@_with_native_note
+def two_point_tangent_apply_isotropic(F, S, lam, mu, grad_v, *, native=False):
+    """``(dP, status)``: :func:`two_point_tangent_apply` for the isotropic tangent ``C = lam I (x) I + 2 mu I_sym``.
+
+    ``F``, ``S`` and ``grad_v`` are 3x3 as in :func:`two_point_tangent_apply`;
+    ``lam`` and ``mu`` are the Lame constants, scalars of the same dtype
+    (f32 or f64) or Python numbers (then constants of that dtype). With
+    ``H = F^T grad_v`` and ``dE = (H + H^T) / 2`` as there,
+    ``C : dE = lam tr(dE) I + 2 mu dE`` and::
+
+        dP[i, j] = (grad_v[i, k] S[k, j])
+                   + (lam tr(H)) F[i, j]
+                   + (2 mu) (F[i, k] dE[k, j])
+
+    summed in that order, with ``tr(H) = H[0, 0] + H[1, 1] + H[2, 2]``
+    (equal to ``tr(dE)``). Agrees with :func:`two_point_tangent_apply` on
+    the Mandel matrix of the same tangent to rounding, not bit for bit.
+
+    ``status`` is that of :func:`two_point_tangent_apply`: ``STATUS_NONFINITE``
+    when an entry of ``dP`` is infinite or NaN, ``STATUS_OK`` otherwise. No
+    sign or range of ``lam`` and ``mu`` is checked. Wrong shapes, a bool,
+    non-float or mixed dtypes raise TaichiTypeError when the kernel is
+    compiled.
+    """
+    name = "two_point_tangent_apply_isotropic"
+    F, S, G, dts = _two_point_kinematics(name, F, S, grad_v)
+    dt = _common_dtype(name, *dts)
+    lam = _scalar_operand(name, "lam", lam, dt)
+    mu = _scalar_operand(name, "mu", mu, dt)
+    if _native.use_native(name, dt, native, "ti.nw.tensors." + name):
+        return tuple(_native.insert(name, (F, S, lam, mu, G), "ti.nw.tensors." + name))
+    H = _ft_times(F, G, dt)
+    dE = _sym_half(H, dt)
+    ltr = _local(lam * (_at(H, 0, 0) + _at(H, 1, 1) + _at(H, 2, 2)))
+    two_mu = _local(_const(dt, 2.0) * mu)
+    dP = _local(
+        _make_matrix(
+            [
+                [
+                    _sum([_at(G, i, k) * _at(S, k, j) for k in range(3)])
+                    + ltr * _at(F, i, j)
+                    + two_mu * _sum([_at(F, i, k) * _at(dE, k, j) for k in range(3)])
+                    for j in range(3)
+                ]
+                for i in range(3)
+            ],
+            dt,
+        )
+    )
+    return dP, _nonfinite_status(dP, dt)
+
+
+# Import after defining the helpers these modules use to avoid circular initialization.
+from taichi.nw._tensor_bulk import voigt_average_bulk_modulus
+from taichi.nw._tensor_cartesian import axial, cofactor, hat, inverse3_det
+from taichi.nw._tensor_congruence import congruence
+from taichi.nw._tensor_jump import jump_basis, sym_outer
+from taichi.nw._tensor_modal import low_rank_update_apply
+
+
 __all__ = [
     "MANDEL_PAIRS",
+    "STATUS_NONFINITE",
+    "STATUS_OK",
+    "STATUS_SINGULAR",
     "SymT2",
     "T4",
     "T4_6",
@@ -1051,6 +1396,9 @@ __all__ = [
     "T4_9x6",
     "TensorStorageType",
     "acoustic",
+    "axial",
+    "cofactor",
+    "congruence",
     "dev_projector_mandel",
     "deviatoric_invariants",
     "dyad",
@@ -1060,9 +1408,13 @@ __all__ = [
     "full_mandel_to_mandel",
     "full_mandel_to_t4",
     "full_to_mandel_map",
+    "hat",
     "identity_mandel",
     "identity_t4",
+    "inverse3_det",
+    "jump_basis",
     "lode_angle",
+    "low_rank_update_apply",
     "mandel_full_to_mandel",
     "mandel_full_to_t4",
     "mandel_to_engineering",
@@ -1077,6 +1429,7 @@ __all__ = [
     "matrix_to_mandel",
     "pair_index",
     "principal_invariants",
+    "sym_outer",
     "sym_part_to_mandel",
     "sym_projector_t4",
     "t4_get",
@@ -1093,6 +1446,9 @@ __all__ = [
     "tensor4_transform",
     "tensor4_transform_add",
     "tensorial_to_mandel",
+    "two_point_tangent_apply",
+    "two_point_tangent_apply_isotropic",
+    "voigt_average_bulk_modulus",
     "voigt_gamma_to_mandel",
     "voigt_to_mandel",
     "vol_projector_mandel",

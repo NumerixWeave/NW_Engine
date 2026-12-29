@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
@@ -544,6 +546,7 @@ class LowerMatrixPtr : public BasicStmtVisitor {
         ptr_base->ret_type.set_is_pointer(true);
         auto lowered =
             std::make_unique<MatrixPtrStmt>(ptr_base.get(), offset.get());
+        lowered->component_snodes = origin->snodes;
         stmt->replace_usages_with(lowered.get());
         modifier_.insert_before(stmt, std::move(stride));
         modifier_.insert_before(stmt, std::move(offset));

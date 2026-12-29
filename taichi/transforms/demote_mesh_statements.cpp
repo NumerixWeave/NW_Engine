@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
@@ -81,21 +83,15 @@ void demote_mesh_statements_offload(OffloadedStmt *offload,
     mesh::MeshRelationType rel_type =
         mesh::relation_by_orders(from_order, to_order);
     if (from_order > to_order) {  // high-to-low relation
+      const int relation_size = stmt->mesh->fixed_relation_size(rel_type);
       if (stmt->is_size()) {
-        stmt->replace_with(Stmt::make<ConstStmt>(
-            TypedConstant{from_type == mesh::MeshElementType::Cell &&
-                                  stmt->to_type == mesh::MeshElementType::Edge
-                              ? /*Cell-Edge=*/6
-                              : (from_order + 1)}));
+        stmt->replace_with(Stmt::make<ConstStmt>(TypedConstant{relation_size}));
       } else {
         SNode *rel_value = stmt->mesh->relations.find(rel_type)->second.value;
         VecStatement block;
-        Stmt *to_size = block.push_back<ConstStmt>(
-            TypedConstant{from_type == mesh::MeshElementType::Cell &&
-                                  stmt->to_type == mesh::MeshElementType::Edge
-                              ? /*Cell-Edge=*/6
-                              : (from_order + 1)});
-        // E.g, v_2 = CV[(c + total_cells_offset) * 4 + 2]
+        Stmt *to_size =
+            block.push_back<ConstStmt>(TypedConstant{relation_size});
+        // E.g, v_2 = CV[(c + total_cells_offset) * 4 + 2] for tetrahedra
         Stmt *offset = offload->total_offset_local.find(from_type)->second;
         Stmt *tmp0 = block.push_back<BinaryOpStmt>(BinaryOpType::add, offset,
                                                    stmt->mesh_idx);

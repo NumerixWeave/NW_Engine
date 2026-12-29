@@ -38,6 +38,12 @@ class TaichiLLVMContext {
     ~ThreadLocalData();
   };
   std::string linking_runtime_bitcode_;
+  // Contents of runtime_nw_<arch>.bc, read when the first kernel that calls a
+  // native ti.nw body is linked. Lazy modules refer to these bytes.
+  std::string nw_native_bitcode_;
+  // Cleared when a lazy open or link of that file fails; it is then parsed
+  // completely for every kernel that needs it.
+  bool nw_native_lazy_{true};
   const CompileConfig &config_;
 
  public:
@@ -147,6 +153,10 @@ class TaichiLLVMContext {
   void link_module_with_cuda_libdevice(std::unique_ptr<llvm::Module> &module);
 
   void link_module_with_amdgpu_libdevice(std::unique_ptr<llvm::Module> &module);
+
+  // Links the native ti.nw bodies that |kernel| calls. Returns false if the
+  // lazy link failed: |kernel| must then be built again from its tasks.
+  bool link_nw_native_bodies(llvm::Linker &linker, llvm::Module *kernel);
 
   static int num_instructions(llvm::Function *func);
 

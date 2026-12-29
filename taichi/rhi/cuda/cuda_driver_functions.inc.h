@@ -8,6 +8,8 @@ PER_CUDA_FUNCTION(init, cuInit, int);
 // Device management
 PER_CUDA_FUNCTION(device_get_count, cuDeviceGetCount, int *);
 PER_CUDA_FUNCTION(device_get, cuDeviceGet, void *, void *);
+PER_CUDA_FUNCTION(device_get_uuid, cuDeviceGetUuid, void *, int);
+PER_CUDA_FUNCTION(device_get_pci_bus_id, cuDeviceGetPCIBusId, char *, int, int);
 PER_CUDA_FUNCTION(device_get_name, cuDeviceGetName, char *, int, void *);
 PER_CUDA_FUNCTION(device_get_attribute, cuDeviceGetAttribute, int *, uint32, void *);
 PER_CUDA_FUNCTION(device_get_default_mem_pool, cuDeviceGetDefaultMemPool, void **, void *);
@@ -17,6 +19,7 @@ PER_CUDA_FUNCTION(device_get_default_mem_pool, cuDeviceGetDefaultMemPool, void *
 PER_CUDA_FUNCTION(context_create, cuCtxCreate_v2, void*, int, void *);
 PER_CUDA_FUNCTION(context_set_current, cuCtxSetCurrent, void *);
 PER_CUDA_FUNCTION(context_get_current, cuCtxGetCurrent, void **);
+PER_CUDA_FUNCTION(context_synchronize, cuCtxSynchronize);
 PER_CUDA_FUNCTION(primary_context_retain, cuDevicePrimaryCtxRetain, void **, int);
 PER_CUDA_FUNCTION(context_set_limit, cuCtxSetLimit, int, std::size_t);
 

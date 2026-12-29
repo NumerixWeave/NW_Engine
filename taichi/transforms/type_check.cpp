@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 // Type checking
 
 #include "taichi/ir/ir.h"
@@ -58,17 +60,18 @@ class TypeCheck : public IRVisitor {
     }
   }
 
-  class AlreadyCaught : std::exception {
+  // Marks an error that an inner block has reported. It keeps the message,
+  // because it outlives the exception that it replaces.
+  class AlreadyCaught : public std::exception {
    public:
-    // AlreadyCaught()
-    explicit AlreadyCaught(std::runtime_error &e) : e_(e) {
+    explicit AlreadyCaught(const std::runtime_error &e) : message_(e.what()) {
     }
     const char *what() const noexcept override {
-      return e_.what();
+      return message_.c_str();
     }
 
    private:
-    std::runtime_error &e_;
+    std::string message_;
   };
 
   void visit(Block *stmt_list) override {

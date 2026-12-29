@@ -24,6 +24,9 @@ class FunctionCreationGuard {
   llvm::Function *body;
   llvm::BasicBlock *old_entry, *allocas, *entry, *old_final, *final;
   llvm::IRBuilder<>::InsertPoint ip;
+  // Exceptions in flight at construction. More of them in the destructor mean
+  // that an exception ends the scope of the guard.
+  int num_exceptions;
 
   FunctionCreationGuard(TaskCodeGenLLVM *mb,
                         std::vector<llvm::Type *> arguments,
@@ -71,6 +74,10 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
 
   std::unordered_map<Function *, llvm::Function *> func_map;
 
+  // Functions that a FunctionCreationGuard has completed. emit_to_module()
+  // verifies them, because the destructor of the guard must not throw.
+  std::vector<llvm::Function *> created_functions;
+
   using IRVisitor::visit;
   using LLVMModuleBuilder::call;
 
@@ -93,6 +100,7 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
                                int arg_depth,
                                bool create_load);
 
+  void mark_ndarray_descriptor_load(llvm::Value *value);
   llvm::Value *get_struct_arg(const std::vector<int> &index, bool create_load);
 
   llvm::Value *get_args_ptr(const Callable *callable, llvm::Value *context);

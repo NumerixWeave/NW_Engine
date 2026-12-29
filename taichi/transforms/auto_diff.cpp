@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
@@ -967,6 +969,19 @@ class ADTransform : public IRVisitor {
     return matrix_init_stmt;
   }
 
+  // The adjoint or dual of |primal|, a component of a matrix field, given the
+  // adjoint or dual of its origin. |counterpart| maps a place to its gradient.
+  Stmt *insert_component_ptr(Stmt *origin,
+                             MatrixPtrStmt *primal,
+                             SNode *(SNode::*counterpart)() const) {
+    auto *ptr = insert<MatrixPtrStmt>(origin, primal->offset);
+    auto &places = ptr->as<MatrixPtrStmt>()->component_snodes;
+    for (auto *place : primal->component_snodes) {
+      places.push_back((place->*counterpart)());
+    }
+    return ptr;
+  }
+
   // utils
   Stmt *sgn(Stmt *inp) {
     return insert<UnaryOpStmt>(UnaryOpType::sgn, load(inp));
@@ -1580,8 +1595,8 @@ class MakeAdjoint : public ADTransform {
       auto adj_ptr = insert<GlobalPtrStmt>(snode, src->indices);
       adj_ptr->ret_type = src->ret_type;
       if (is_ptr_offset) {
-        adj_ptr = insert<MatrixPtrStmt>(adj_ptr,
-                                        stmt->src->as<MatrixPtrStmt>()->offset);
+        adj_ptr = insert_component_ptr(
+            adj_ptr, stmt->src->as<MatrixPtrStmt>(), &SNode::get_adjoint);
       }
       insert<AtomicOpStmt>(AtomicOpType::add, adj_ptr, load(adjoint(stmt)));
       return;
@@ -1650,8 +1665,8 @@ class MakeAdjoint : public ADTransform {
       adjoint_ptr = insert<GlobalPtrStmt>(snode, dest->indices);
       adjoint_ptr->ret_type = dest->ret_type;
       if (is_ptr_offset) {
-        adjoint_ptr = insert<MatrixPtrStmt>(
-            adjoint_ptr, stmt->dest->as<MatrixPtrStmt>()->offset);
+        adjoint_ptr = insert_component_ptr(
+            adjoint_ptr, stmt->dest->as<MatrixPtrStmt>(), &SNode::get_adjoint);
       }
       accumulate(stmt->val, insert<GlobalLoadStmt>(adjoint_ptr));
     }
@@ -1726,8 +1741,8 @@ class MakeAdjoint : public ADTransform {
       auto adjoint_ptr = insert<GlobalPtrStmt>(snode, dest->indices);
       adjoint_ptr->ret_type = dest->ret_type;
       if (is_ptr_offset) {
-        adjoint_ptr = insert<MatrixPtrStmt>(
-            adjoint_ptr, stmt->dest->as<MatrixPtrStmt>()->offset);
+        adjoint_ptr = insert_component_ptr(
+            adjoint_ptr, stmt->dest->as<MatrixPtrStmt>(), &SNode::get_adjoint);
       }
       accumulate(stmt->val, insert<GlobalLoadStmt>(adjoint_ptr));
       stmt->parent->erase(stmt);
@@ -2130,8 +2145,8 @@ class MakeDual : public ADTransform {
     auto dual_ptr = insert<GlobalPtrStmt>(snode, src->indices);
     dual_ptr->ret_type = src->ret_type;
     if (is_ptr_offset) {
-      dual_ptr = insert<MatrixPtrStmt>(dual_ptr,
-                                       stmt->src->as<MatrixPtrStmt>()->offset);
+      dual_ptr = insert_component_ptr(
+          dual_ptr, stmt->src->as<MatrixPtrStmt>(), &SNode::get_dual);
     }
     accumulate(stmt, insert<GlobalLoadStmt>(dual_ptr));
   }
@@ -2155,8 +2170,8 @@ class MakeDual : public ADTransform {
     auto dual_ptr = insert<GlobalPtrStmt>(snode, dest->indices);
     dual_ptr->ret_type = dest->ret_type;
     if (is_ptr_offset) {
-      dual_ptr = insert<MatrixPtrStmt>(dual_ptr,
-                                       stmt->dest->as<MatrixPtrStmt>()->offset);
+      dual_ptr = insert_component_ptr(
+          dual_ptr, stmt->dest->as<MatrixPtrStmt>(), &SNode::get_dual);
     }
     insert<AtomicOpStmt>(AtomicOpType::add, dual_ptr, load(dual(stmt->val)));
   }
@@ -2180,8 +2195,8 @@ class MakeDual : public ADTransform {
     auto dual_ptr = insert<GlobalPtrStmt>(snode, dest->indices);
     dual_ptr->ret_type = dest->ret_type;
     if (is_ptr_offset) {
-      dual_ptr = insert<MatrixPtrStmt>(dual_ptr,
-                                       stmt->dest->as<MatrixPtrStmt>()->offset);
+      dual_ptr = insert_component_ptr(
+          dual_ptr, stmt->dest->as<MatrixPtrStmt>(), &SNode::get_dual);
     }
     insert<AtomicOpStmt>(AtomicOpType::add, dual_ptr, load(dual(stmt->val)));
   }

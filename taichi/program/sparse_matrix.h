@@ -1,4 +1,8 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
+
+#include <vector>
 
 #include "taichi/common/core.h"
 #include "taichi/inc/constants.h"
@@ -155,6 +159,7 @@ class EigenSparseMatrix : public SparseMatrix {
 
   virtual EigenSparseMatrix &operator+=(const EigenSparseMatrix &other) {
     this->matrix_ += other.matrix_;
+    value_map_.clear();
     return *this;
   };
 
@@ -165,6 +170,7 @@ class EigenSparseMatrix : public SparseMatrix {
 
   virtual EigenSparseMatrix &operator-=(const EigenSparseMatrix &other) {
     this->matrix_ -= other.matrix_;
+    value_map_.clear();
     return *this;
   }
 
@@ -216,8 +222,30 @@ class EigenSparseMatrix : public SparseMatrix {
 
   void spmv(Program *prog, const Ndarray &x, const Ndarray &y);
 
+  // Stores a private copy of offsets, the position in valuePtr() of each
+  // element of later scatter_values input. The matrix must be compressed and
+  // offsets an aligned permutation of [0, nonZeros()). The copy is checked, so
+  // later changes to the caller's array have no effect. Throws
+  // std::invalid_argument on failure and keeps the previous map.
+  void set_value_map(const int32 *offsets, int64 num_offsets);
+
+  // Writes values[k] to valuePtr()[map[k]] for every k, keeping the pattern
+  // and explicit zeros. values must be a live ndarray created by prog, a
+  // scalar vector of the matrix's scalar type on the CPU with one element per
+  // nonzero, and the map must have been set for the present pattern. Nothing
+  // of values is read before its membership in prog is confirmed. Every check
+  // precedes the first write; a failed check throws std::invalid_argument and
+  // leaves the matrix unchanged.
+  void scatter_values(Program *prog, const Ndarray *values);
+
+  // The caller keeps the synchronized host vector alive through the scatter.
+  void scatter_host_values(const typename EigenMatrix::Scalar *source,
+                           int64 count);
+
  private:
   EigenMatrix matrix_;
+  // Empty until set_value_map; cleared when the pattern can change.
+  std::vector<int32> value_map_;
 };
 
 class CuSparseMatrix : public SparseMatrix {

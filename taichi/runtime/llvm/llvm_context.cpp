@@ -5,6 +5,9 @@
 
 #include "taichi/runtime/llvm/llvm_context.h"
 
+#include <fstream>
+#include <sstream>
+
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/STLExtras.h"
@@ -22,6 +25,9 @@
 #ifdef TI_WITH_AMDGPU
 #include "llvm/IR/IntrinsicsAMDGPU.h"
 #endif  // TI_WITH_AMDGPU
+#include "llvm/IR/DiagnosticHandler.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
@@ -44,6 +50,7 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/TargetParser/Triple.h"
 
+#include "taichi/ir/nw_tensor_ops.h"
 #include "taichi/util/lang_util.h"
 #include "taichi/jit/jit_session.h"
 #include "taichi/common/task.h"
@@ -357,10 +364,45 @@ std::unique_ptr<llvm::Module> TaichiLLVMContext::clone_runtime_module() {
   return cloned;
 }
 
+// Links |source| into the module of |linker|, whose context is |context|, and
+// returns the errors of the linker, empty if there was none. The linker
+// reports an error to the context, which ends the process if no handler takes
+// it. A handler takes the errors of the linker during this call only; any
+// other diagnostic goes where it went before.
+static std::string link_needed_functions(llvm::LLVMContext &context,
+                                         llvm::Linker &linker,
+                                         std::unique_ptr<llvm::Module> source) {
+  struct Handler : llvm::DiagnosticHandler {
+    std::unique_ptr<llvm::DiagnosticHandler> previous;
+    std::string errors;
+    bool handleDiagnostics(const llvm::DiagnosticInfo &info) override {
+      if (info.getKind() != llvm::DK_Linker ||
+          info.getSeverity() != llvm::DS_Error) {
+        return previous && previous->handleDiagnostics(info);
+      }
+      llvm::raw_string_ostream stream(errors);
+      llvm::DiagnosticPrinterRawOStream printer(stream);
+      stream << (errors.empty() ? "" : "; ");
+      info.print(printer);
+      return true;
+    }
+  };
+  auto owned = std::make_unique<Handler>();
+  auto *handler = owned.get();
+  handler->previous = context.getDiagnosticHandler();
+  context.setDiagnosticHandler(std::move(owned));
+  const bool failed = linker.linkInModule(
+      std::move(source),
+      llvm::Linker::LinkOnlyNeeded | llvm::Linker::OverrideFromSrc);
+  auto errors = std::move(handler->errors);
+  context.setDiagnosticHandler(std::move(handler->previous));
+  return failed && errors.empty() ? "unknown linker error" : errors;
+}
+
 // The native ti.nw bodies of runtime_module/nw_tensor_ops.h: the extern "C"
 // functions nw_<op>_<dt> and the C++ helpers of namespace nw_native, whose
 // mangled names start with _ZN9nw_native (_ZZN9nw_native for entities local
-// to one of its functions). No other runtime function has these prefixes.
+// to one of its functions). No runtime function has these prefixes.
 static bool is_nw_native_function(llvm::StringRef name) {
   return name.starts_with("nw_") || name.starts_with("_ZN9nw_native") ||
          name.starts_with("_ZZN9nw_native");
@@ -374,24 +416,107 @@ static bool is_nw_native_function(llvm::StringRef name) {
 // addition, while the same body inlined into a kernel is compiled for the
 // host and fused where the host has FMA: the inline policy would change
 // results. Removing the target attributes from the native bodies makes them
-// take the host target like the kernels that call them. The rest of the
-// runtime keeps the attributes it was compiled with.
-static void compile_nw_native_bodies_for_host(llvm::Module *module,
-                                              const std::string &bitcode) {
-  int count = 0;
+// take the host target like the kernels that call them. The runtime keeps the
+// attributes it was compiled with.
+static void compile_nw_native_bodies_for_host(llvm::Module *module) {
   for (auto &f : *module) {
-    if (f.isDeclaration() || !is_nw_native_function(f.getName())) {
-      continue;
+    if (is_nw_native_function(f.getName())) {
+      f.removeFnAttr("target-cpu");
+      f.removeFnAttr("target-features");
+      f.removeFnAttr("tune-cpu");
     }
-    f.removeFnAttr("target-cpu");
-    f.removeFnAttr("target-features");
-    f.removeFnAttr("tune-cpu");
-    ++count;
   }
-  TI_ASSERT_INFO(count > 0,
-                 "Runtime bitcode {} has no native tensor-operation bodies "
-                 "(nw_*): it does not belong to this build",
-                 bitcode);
+}
+
+bool TaichiLLVMContext::link_nw_native_bodies(llvm::Linker &linker,
+                                              llvm::Module *kernel) {
+  std::vector<llvm::Function *> called;
+  for (auto &f : *kernel) {
+    if (f.isDeclaration() && f.getName().starts_with("nw_")) {
+      called.push_back(&f);
+    }
+  }
+  if (called.empty()) {
+    return true;
+  }
+  TI_PROFILER("link_tasks_link_nw_native_bodies");
+  const auto path =
+      fmt::format("{}/runtime_nw_{}.bc", runtime_lib_dir(), arch_name(arch_));
+  if (nw_native_bitcode_.empty()) {
+    std::ifstream ifs(path, std::ios::binary);
+    TI_ERROR_IF(!ifs,
+                "Bitcode file ({}) not found. It holds the native ti.nw "
+                "bodies, and this kernel calls {}",
+                path, called[0]->getName().str());
+    std::ostringstream bytes;
+    bytes << ifs.rdbuf();
+    nw_native_bitcode_ = bytes.str();
+  }
+
+  // The lazy module reads its function bodies from nw_native_bitcode_ while
+  // it is linked, and only the ones that the kernel needs.
+  const llvm::MemoryBufferRef buffer(nw_native_bitcode_, path);
+  auto &context = kernel->getContext();
+  auto opened = nw_native_lazy_ ? llvm::getLazyBitcodeModule(buffer, context)
+                                : llvm::parseBitcodeFile(buffer, context);
+  if (!opened) {
+    const auto reason = llvm::toString(opened.takeError());
+    TI_ERROR_IF(!nw_native_lazy_, "Broken bitcode file ({}): {}", path, reason);
+    TI_WARN("Cannot open {} lazily, reading all of it: {}", path, reason);
+    nw_native_lazy_ = false;
+    return link_nw_native_bodies(linker, kernel);
+  }
+  auto bodies = std::move(*opened);
+
+  std::string id;
+  if (auto *global = bodies->getNamedGlobal("nw_native_body_id");
+      global && global->hasInitializer()) {
+    auto *data =
+        llvm::dyn_cast<llvm::ConstantDataArray>(global->getInitializer());
+    if (data && data->isCString()) {
+      id = data->getAsCString().str();
+    }
+  }
+  const auto expected_id =
+      fmt::format("{}:{}", arch_name(arch_), nw::native_body_sha256());
+  TI_ERROR_IF(id != expected_id,
+              "Bitcode file ({}) does not belong to this build: its native "
+              "ti.nw bodies are \"{}\" and the engine expects \"{}\"",
+              path, id, expected_id);
+  for (auto *f : called) {
+    auto *body = bodies->getFunction(f->getName());
+    TI_ERROR_IF(!body || body->isDeclaration() ||
+                    body->getFunctionType() != f->getFunctionType(),
+                "Bitcode file ({}) has no native body {} with the arguments "
+                "that this kernel passes",
+                path, f->getName().str());
+  }
+
+  // What module_from_file does to the runtime. Attributes set before a body
+  // is read stay on the function.
+  for (auto &f : *bodies) {
+    mark_inline(&f);
+  }
+  if (arch_is_cpu(arch_)) {
+    compile_nw_native_bodies_for_host(bodies.get());
+  }
+  strip_nvvmir_version(bodies.get());
+  auto *runtime = linking_context_data->runtime_module.get();
+  bodies->setTargetTriple(runtime->getTargetTriple());
+  bodies->setDataLayout(runtime->getDataLayout());
+
+  auto errors = link_needed_functions(context, linker, std::move(bodies));
+  if (nw_native_lazy_ && get_environ_config("TI_NW_FAIL_LAZY_NATIVE_BODIES")) {
+    errors = "failure requested for a test";
+  }
+  if (errors.empty()) {
+    return true;
+  }
+  TI_ERROR_IF(!nw_native_lazy_, "Cannot link the native ti.nw bodies of {}: {}",
+              path, errors);
+  TI_WARN("Lazy link of {} failed, retrying with all of it: {}", path, errors);
+  nw_native_lazy_ = false;
+  return false;
 }
 
 std::unique_ptr<llvm::Module> TaichiLLVMContext::module_from_file(
@@ -400,13 +525,6 @@ std::unique_ptr<llvm::Module> TaichiLLVMContext::module_from_file(
   auto ctx = get_this_thread_context();
   std::unique_ptr<llvm::Module> module = module_from_bitcode_file(
       fmt::format("{}/{}", runtime_lib_dir(), file), ctx);
-  // Every runtime module of this context (per thread, for linking, for the
-  // runtime JIT module) is this module or a clone of it, and kernel modules
-  // take their runtime functions from those, so this covers every kernel.
-  if (arch_is_cpu(arch_)) {
-    compile_nw_native_bodies_for_host(
-        module.get(), fmt::format("{}/{}", runtime_lib_dir(), file));
-  }
   if (arch_ == Arch::cuda || arch_ == Arch::amdgpu) {
     // Replace stub functions in the runtime bitcode with inline wrappers
     // around LLVM intrinsics. The runtime module is compiled from C++ with
@@ -438,12 +556,11 @@ std::unique_ptr<llvm::Module> TaichiLLVMContext::module_from_file(
       TaichiLLVMContext::mark_inline(func);
     };
 
-    auto patch_atomic_add = [&](std::string name,
+    auto patch_atomic_rmw = [&](std::string name,
                                 llvm::AtomicRMWInst::BinOp op) {
+      // Every name is defined in runtime_module/atomic.h, for each GPU target.
       auto func = module->getFunction(name);
-      if (!func) {
-        return;
-      }
+      TI_ERROR_IF(!func, "Runtime bitcode has no function {} to patch", name);
       func->deleteBody();
       auto bb = llvm::BasicBlock::Create(*ctx, "entry", func);
       IRBuilder<> builder(*ctx);
@@ -457,12 +574,22 @@ std::unique_ptr<llvm::Module> TaichiLLVMContext::module_from_file(
       TaichiLLVMContext::mark_inline(func);
     };
 
-    patch_atomic_add("atomic_add_i32", llvm::AtomicRMWInst::Add);
-    patch_atomic_add("atomic_add_i64", llvm::AtomicRMWInst::Add);
-    patch_atomic_add("atomic_add_f64", llvm::AtomicRMWInst::FAdd);
-    patch_atomic_add("atomic_add_f32", llvm::AtomicRMWInst::FAdd);
+    patch_atomic_rmw("atomic_add_i32", llvm::AtomicRMWInst::Add);
+    patch_atomic_rmw("atomic_add_i64", llvm::AtomicRMWInst::Add);
+    patch_atomic_rmw("atomic_add_f64", llvm::AtomicRMWInst::FAdd);
+    patch_atomic_rmw("atomic_add_f32", llvm::AtomicRMWInst::FAdd);
 
     if (arch_ == Arch::cuda) {
+      // The runtime's reductions use the instructions that the code generator
+      // emits for other integer minima and maxima, not a compare-and-swap
+      // loop.
+      patch_atomic_rmw("atomic_min_i32", llvm::AtomicRMWInst::Min);
+      patch_atomic_rmw("atomic_max_i32", llvm::AtomicRMWInst::Max);
+      patch_atomic_rmw("atomic_min_i64", llvm::AtomicRMWInst::Min);
+      patch_atomic_rmw("atomic_max_i64", llvm::AtomicRMWInst::Max);
+      patch_atomic_rmw("atomic_min_u64", llvm::AtomicRMWInst::UMin);
+      patch_atomic_rmw("atomic_max_u64", llvm::AtomicRMWInst::UMax);
+
       taichi::ScopedProfiler patch_profiler("runtime_bitcode_patch_cuda");
       module->setTargetTriple(llvm::Triple("nvptx64-nvidia-cuda"));
 
@@ -1172,6 +1299,11 @@ LLVMCompiledKernel TaichiLLVMContext::link_compiled_tasks(
         llvm::CloneModule(*linking_context_data->struct_modules[tree_id]),
         llvm::Linker::LinkOnlyNeeded | llvm::Linker::OverrideFromSrc);
   }
+  // Before the runtime, which defines the functions that the bodies call.
+  if (!link_nw_native_bodies(linker, mod.get())) {
+    // A failed link may have changed the destination. Replay from the tasks.
+    return link_compiled_tasks(std::move(data_list));
+  }
   taichi::ScopedProfiler prepare_profiler("link_tasks_prepare_runtime_module");
   std::unique_ptr<llvm::Module> runtime_module;
   if (!linking_runtime_bitcode_.empty()) {
@@ -1204,19 +1336,19 @@ LLVMCompiledKernel TaichiLLVMContext::link_compiled_tasks(
     add_struct_for_func(runtime_module.get(), tls_size);
   }
   prepare_profiler.stop();
-  bool failed;
+  std::string errors;
   {
     TI_PROFILER("link_tasks_link_runtime_module");
-    failed = linker.linkInModule(
-        std::move(runtime_module),
-        llvm::Linker::LinkOnlyNeeded | llvm::Linker::OverrideFromSrc);
+    errors = link_needed_functions(*linking_context_data->llvm_context, linker,
+                                   std::move(runtime_module));
   }
-  if (failed) {
+  if (!errors.empty()) {
     if (linking_runtime_bitcode_.empty()) {
-      TI_ERROR("Cannot link runtime module");
+      TI_ERROR("Cannot link runtime module: {}", errors);
     }
     // A failed link may have changed the destination. Replay from the tasks.
-    TI_WARN("Lazy runtime link failed, retrying with the full runtime");
+    TI_WARN("Lazy runtime link failed, retrying with the full runtime: {}",
+            errors);
     linking_runtime_bitcode_.clear();
     return link_compiled_tasks(std::move(data_list));
   }

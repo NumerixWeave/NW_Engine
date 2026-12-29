@@ -1,5 +1,7 @@
+# Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
 from taichi.lang.enums import Layout, to_boundary_enum
 from taichi.types.compound_types import CompoundType, matrix, vector
+from taichi.types.primitive_types import canonical_type
 from taichi.lang import util
 
 
@@ -72,9 +74,9 @@ class NdarrayType:
         if field_dim is not None:
             raise ValueError("The field_dim argument for ndarray type is already deprecated. Please use ndim instead.")
         if element_dim is not None or element_shape is not None:
-            self.dtype = _make_matrix_dtype_from_element_shape(element_dim, element_shape, dtype)
+            self.dtype = canonical_type(_make_matrix_dtype_from_element_shape(element_dim, element_shape, dtype))
         else:
-            self.dtype = dtype
+            self.dtype = canonical_type(dtype)
 
         self.ndim = ndim
         self.layout = Layout.AOS

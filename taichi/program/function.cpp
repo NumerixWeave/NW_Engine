@@ -2,10 +2,31 @@
 
 #include "taichi/program/function.h"
 #include "taichi/program/program.h"
+#include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/analysis/offline_cache_util.h"
 
 namespace taichi::lang {
+
+void FieldPlaces::add(const std::unordered_set<SNode *> &places) {
+  for (auto *place : places) {
+    // Lists of dynamic SNodes are not read or written through loads and stores.
+    if (!place->is_place() || !places_.insert(place).second)
+      continue;
+    // No analysis relates the value of a random number to another index.
+    std::vector<Stmt *> indices;
+    for (int i = 0; i < place->num_active_indices; i++) {
+      stmts_.push_back(
+          std::make_unique<RandStmt>(DataType(PrimitiveType::i32)));
+      indices.push_back(stmts_.back().get());
+    }
+    auto ptr = std::make_unique<GlobalPtrStmt>(place, indices,
+                                               /*activate=*/false);
+    ptr->ret_type.set_is_pointer(true);
+    pointers_.push_back(ptr.get());
+    stmts_.push_back(std::move(ptr));
+  }
+}
 
 Function::Function(Program *program, const FunctionKey &func_key)
     : func_key(func_key) {
@@ -18,6 +39,7 @@ void Function::set_function_body(const std::function<void()> &func) {
                                               /*is_kernel_=*/false);
   ir = context->get_root();
   ir_stage_ = IRStage::AST;
+  compile_error_ = nullptr;
 
   TI_ASSERT(ir->is<Block>());
   ir->as<Block>()->set_parent_callable(this);
@@ -28,7 +50,7 @@ void Function::set_function_body(const std::function<void()> &func) {
 
   if (program->compile_config().offline_cache) {  // For generating AST-Key
     std::ostringstream oss;
-    gen_offline_cache_key(ir.get(), &oss, program->compile_config().arch);
+    gen_offline_cache_key(ir.get(), &oss, program->compile_config());
     ast_serialization_data_ = oss.str();
   }
 }
@@ -40,6 +62,19 @@ void Function::set_function_body(std::unique_ptr<IRNode> func_body) {
   ir->as<Block>()->set_parent_callable(this);
 
   ir_stage_ = IRStage::InitialIR;
+  compile_error_ = nullptr;
+}
+
+void Function::set_compile_error(std::exception_ptr error) {
+  if (!compile_error_) {
+    compile_error_ = std::move(error);
+  }
+}
+
+void Function::rethrow_compile_error() const {
+  if (compile_error_) {
+    std::rethrow_exception(compile_error_);
+  }
 }
 
 std::string Function::get_name() const {

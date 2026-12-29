@@ -4,6 +4,7 @@
 #include "taichi/codegen/llvm/codegen_llvm.h"
 
 #include <algorithm>
+#include <exception>
 
 #ifdef TI_WITH_LLVM
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -28,7 +29,7 @@ FunctionCreationGuard::FunctionCreationGuard(
     TaskCodeGenLLVM *mb,
     std::vector<llvm::Type *> arguments,
     const std::string &func_name)
-    : mb(mb) {
+    : mb(mb), num_exceptions(std::uncaught_exceptions()) {
   // Create the loop body function
   auto body_function_type = llvm::FunctionType::get(
       llvm::Type::getVoidTy(*mb->llvm_context), arguments, false);
@@ -60,6 +61,15 @@ FunctionCreationGuard::FunctionCreationGuard(
 }
 
 FunctionCreationGuard::~FunctionCreationGuard() {
+  if (std::uncaught_exceptions() > num_exceptions) {
+    // The function stays incomplete, and its module is discarded.
+    mb->returned = false;
+    mb->entry_block = old_entry;
+    mb->final_block = old_final;
+    mb->func = old_func;
+    mb->builder->restoreIP(ip);
+    return;
+  }
   if (!mb->returned) {
     mb->builder->CreateBr(final);
   }
@@ -75,7 +85,7 @@ FunctionCreationGuard::~FunctionCreationGuard() {
   mb->func = old_func;
   mb->builder->restoreIP(ip);
 
-  TI_ASSERT(!llvm::verifyFunction(*body, &llvm::errs()));
+  mb->created_functions.push_back(body);
 }
 
 namespace {
@@ -1603,7 +1613,9 @@ void TaskCodeGenLLVM::visit(GlobalStoreStmt *stmt) {
       TI_NOT_IMPLEMENTED;
     }
   } else {
-    builder->CreateStore(llvm_val[stmt->val], llvm_val[stmt->dest]);
+    auto *value = llvm_val[stmt->val];
+    align_to_component(builder->CreateStore(value, llvm_val[stmt->dest]),
+                       value->getType());
   }
 }
 
@@ -1644,8 +1656,8 @@ void TaskCodeGenLLVM::create_global_load(GlobalLoadStmt *stmt,
       llvm_val[stmt] =
           create_intrinsic_load(ptr, tlctx->get_data_type(stmt->ret_type));
     } else {
-      llvm_val[stmt] =
-          builder->CreateLoad(tlctx->get_data_type(stmt->ret_type), ptr);
+      auto *type = tlctx->get_data_type(stmt->ret_type);
+      llvm_val[stmt] = align_to_component(builder->CreateLoad(type, ptr), type);
     }
   }
 }
@@ -1860,7 +1872,10 @@ void TaskCodeGenLLVM::visit(GetChStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(MatrixPtrStmt *stmt) {
-  if (stmt->offset_used_as_index()) {
+  // The offset from a whole matrix is an index. A component of a field with a
+  // run-time index has its first component as origin and an offset in bytes.
+  if (stmt->offset_used_as_index() ||
+      stmt->origin->ret_type.ptr_removed()->is<TensorType>()) {
     auto type = tlctx->get_data_type(stmt->origin->ret_type.ptr_removed());
 
     auto casted_ptr = builder->CreateBitCast(llvm_val[stmt->origin],
@@ -1878,6 +1893,17 @@ void TaskCodeGenLLVM::visit(MatrixPtrStmt *stmt) {
     auto dt = stmt->ret_type.ptr_removed();
     llvm_val[stmt] = builder->CreateIntToPtr(
         target_address, llvm::PointerType::get(tlctx->get_data_type(dt), 0));
+  }
+}
+
+void TaskCodeGenLLVM::mark_ndarray_descriptor_load(llvm::Value *value) {
+  // Only the host writes kernel argument buffers, before launch. A real
+  // function's caller stores arguments into an alloca. After inlining,
+  // those stores and the descriptor loads can be in the same function.
+  if (current_callable == kernel) {
+    llvm::cast<llvm::LoadInst>(value)->setMetadata(
+        llvm::LLVMContext::MD_invariant_load,
+        llvm::MDNode::get(builder->getContext(), {}));
   }
 }
 
@@ -1903,6 +1929,7 @@ void TaskCodeGenLLVM::visit(ExternalPtrStmt *stmt) {
       struct_type, llvm_val.at(stmt->base_ptr),
       {tlctx->get_constant(0), tlctx->get_constant(int(stmt->is_grad) + 1)});
   auto *ptr_val = builder->CreateLoad(tlctx->get_data_type(ptr_type), gep);
+  mark_ndarray_descriptor_load(ptr_val);
 
   int num_indices = stmt->indices.size();
   std::vector<llvm::Value *> sizes(num_indices);
@@ -1934,6 +1961,7 @@ void TaskCodeGenLLVM::visit(ExternalPtrStmt *stmt) {
          tlctx->get_constant(i)});
     raw_arg =
         builder->CreateLoad(tlctx->get_data_type(PrimitiveType::i32), raw_arg);
+    mark_ndarray_descriptor_load(raw_arg);
     sizes[i] = raw_arg;
   }
 
@@ -2005,6 +2033,7 @@ void TaskCodeGenLLVM::visit(ExternalTensorShapeAlongAxisStmt *stmt) {
   extended_arg_id.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
   extended_arg_id.push_back(axis);
   llvm_val[stmt] = get_struct_arg(extended_arg_id, /*create_load=*/true);
+  mark_ndarray_descriptor_load(llvm_val[stmt]);
 }
 
 void TaskCodeGenLLVM::visit(ExternalTensorBasePtrStmt *stmt) {
@@ -2013,6 +2042,7 @@ void TaskCodeGenLLVM::visit(ExternalTensorBasePtrStmt *stmt) {
                           : TypeFactory::DATA_PTR_POS_IN_NDARRAY;
   arg_id.push_back(pos);
   llvm_val[stmt] = get_struct_arg(arg_id, /*create_load=*/true);
+  mark_ndarray_descriptor_load(llvm_val[stmt]);
 }
 
 std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt,
@@ -2440,7 +2470,8 @@ void TaskCodeGenLLVM::visit(InternalFuncStmt *stmt) {
 }
 
 // Calls the native body nw_<op>_<dt>(outputs..., inputs..., static ints...)
-// of the runtime module with the addresses of the operand variables. An
+// with the addresses of the operand variables. The task only declares the
+// body; TaichiLLVMContext::link_nw_native_bodies supplies it. An
 // outlined body stays a call (noinline at the call site), so LLVM optimizes it
 // once per module instead of once per call site. Which operations are
 // outlined under the default policy depends on the operation and on the
@@ -2459,8 +2490,18 @@ void TaskCodeGenLLVM::visit(NwTensorOpStmt *stmt) {
   for (int value : nw::native_static_args(op, input_types)) {
     args.push_back(tlctx->get_constant(value));
   }
-  auto *result =
-      call(nw::native_symbol(op, stmt->element_type), std::move(args));
+  std::vector<llvm::Type *> arg_types;
+  for (auto *arg : args) {
+    arg_types.push_back(arg->getType());
+  }
+  auto *body = llvm::cast<llvm::Function>(
+      module
+          ->getOrInsertFunction(
+              nw::native_symbol(op, stmt->element_type),
+              llvm::FunctionType::get(llvm::Type::getVoidTy(*llvm_context),
+                                      arg_types, false))
+          .getCallee());
+  auto *result = call(body, std::move(args));
   const auto policy = static_cast<nw::InlinePolicy>(stmt->inline_policy);
   if (nw::native_outlined(op, policy, current_arch())) {
     llvm::cast<llvm::CallInst>(result)->addFnAttr(llvm::Attribute::NoInline);
@@ -2757,6 +2798,9 @@ llvm::Value *TaskCodeGenLLVM::emit_struct_meta(SNode *snode) {
 void TaskCodeGenLLVM::emit_to_module() {
   TI_AUTO_PROF
   ir->accept(this);
+  for (auto *function : created_functions) {
+    TI_ASSERT(!llvm::verifyFunction(*function, &llvm::errs()));
+  }
 }
 
 LLVMCompiledTask TaskCodeGenLLVM::run_compilation() {
@@ -2843,6 +2887,10 @@ void TaskCodeGenLLVM::visit(ReferenceStmt *stmt) {
 
 void TaskCodeGenLLVM::visit(FuncCallStmt *stmt) {
   if (!func_map.count(stmt->func)) {
+    stmt->func->rethrow_compile_error();
+    TI_ERROR_IF(stmt->func->ir_stage() != Function::IRStage::OptimizedIR,
+                "The body of the real function {} is not fully lowered.",
+                stmt->func->get_name());
     auto guard = get_function_creation_guard(
         {llvm::PointerType::get(get_runtime_type("RuntimeContext"), 0)},
         stmt->func->get_name());

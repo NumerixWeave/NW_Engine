@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/analysis/mesh_bls_analyzer.h"
 
 #include "taichi/system/profiler.h"
@@ -36,7 +38,9 @@ void MeshBLSAnalyzer::record_access(Stmt *stmt, AccessFlag flag) {
     return;
   auto snode = ptr->snode;
   if (!caches_->has(snode)) {
-    if (auto_mesh_local_ &&
+    // The cache holds scalars, so a pointer to a whole vector or matrix is not
+    // a candidate. One the user names is reported by MakeMeshBlockLocal.
+    if (auto_mesh_local_ && !ptr->ret_type.ptr_removed()->is<TensorType>() &&
         (flag == AccessFlag::accumulate ||
          (flag == AccessFlag::read && config_.arch == Arch::cuda)) &&
         (!idx->is<LoopIndexStmt>() ||

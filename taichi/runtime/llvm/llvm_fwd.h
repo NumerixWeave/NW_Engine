@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
 
 namespace llvm {
@@ -10,6 +12,7 @@ class DataLayout;
 class StructType;
 class JITSymbol;
 class ExitOnError;
+class Linker;
 namespace orc {
 class ThreadSafeContext;
 }

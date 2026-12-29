@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/program/argpack.h"
 #include "taichi/program/program.h"
 #include "fp16.h"
@@ -79,7 +81,7 @@ void ArgPack::write(const std::vector<int> &I, TypedConstant val) const {
   size_t size = data_type_size(element_dt);
   if (element_dt->is_primitive(PrimitiveTypeID::f16)) {
     uint16_t float16 = fp16_ieee_from_fp32_value(val.val_f32);
-    std::memcpy(&val.value_bits, &float16, 4);
+    std::memcpy(&val.value_bits, &float16, sizeof(float16));
   }
 
   taichi::lang::Device::AllocParams alloc_params;

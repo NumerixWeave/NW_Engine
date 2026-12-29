@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
 
 #include <atomic>
@@ -51,6 +53,11 @@ int to_end_element_order(MeshRelationType rel);
 MeshRelationType relation_by_orders(int from_order, int to_order);
 MeshRelationType inverse_relation(MeshRelationType rel);
 
+// Entries per element of a relation from a higher to a lower order in a mesh of
+// triangles or tetrahedra: a tetrahedron has six edges, every other pair of
+// entities has one entry more than the order of the larger one.
+int simplex_relation_size(MeshRelationType rel);
+
 struct MeshLocalRelation {
   MeshLocalRelation(SNode *value_, SNode *patch_offset_, SNode *offset_)
       : value(value_), patch_offset(patch_offset_), offset(offset_) {
@@ -62,6 +69,9 @@ struct MeshLocalRelation {
   }
 
   bool fixed;
+  // Entries per element of a fixed relation. 0 stands for the size in a mesh of
+  // triangles or tetrahedra.
+  int size{0};
   SNode *value{nullptr};
   SNode *patch_offset{nullptr};
   SNode *offset{nullptr};
@@ -85,6 +95,16 @@ class Mesh {
       index_mapping{};  // mapping from one index space to another index space
 
   std::map<MeshRelationType, MeshLocalRelation> relations;
+
+  // Names of the attributes for error messages, one entry per component. They
+  // do not affect the generated code and are not part of the offline cache key.
+  std::unordered_map<const SNode *, std::string> attribute_names{};
+
+  // Entries per element of the fixed relation `type`.
+  int fixed_relation_size(MeshRelationType type) const;
+
+  // Declares `size` entries per element for the fixed relation `type`.
+  void set_fixed_relation_size(MeshRelationType type, int size);
 };
 
 struct MeshPtr {  // Mesh wrapper in python

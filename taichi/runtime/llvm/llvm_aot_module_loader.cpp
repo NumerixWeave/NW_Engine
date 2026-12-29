@@ -1,8 +1,41 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/runtime/llvm/llvm_aot_module_loader.h"
 #include "taichi/runtime/llvm/aot_graph_data.h"
 
+#include "llvm/IR/Module.h"
+#include "llvm/TargetParser/Triple.h"
+
 namespace taichi::lang {
 namespace LLVM {
+
+void check_aot_kernel_target(const llvm::Module &module,
+                             Arch arch,
+                             const std::string &name) {
+  const llvm::Triple triple(module.getTargetTriple());
+  bool matches = false;
+  switch (triple.getArch()) {
+    case llvm::Triple::UnknownArch:
+      return;
+    case llvm::Triple::x86_64:
+      matches = arch == Arch::x64;
+      break;
+    case llvm::Triple::aarch64:
+      matches = arch == Arch::arm64;
+      break;
+    case llvm::Triple::nvptx64:
+      matches = arch == Arch::cuda;
+      break;
+    case llvm::Triple::amdgcn:
+      matches = arch == Arch::amdgpu;
+      break;
+    default:
+      break;
+  }
+  TI_ERROR_IF(!matches,
+              "AOT kernel {} was compiled for target {} and cannot run on {}",
+              name, triple.str(), arch_name(arch));
+}
 
 FunctionType LlvmAotModule::convert_module_to_function(
     const std::string &name,
@@ -24,6 +57,8 @@ LlvmOfflineCache::KernelCacheData LlvmAotModule::load_kernel_from_cache(
   auto ok = cache_reader_->get_kernel_cache(loaded, name,
                                             *tlctx->get_this_thread_context());
   TI_ERROR_IF(!ok, "Failed to load kernel={}", name);
+  check_aot_kernel_target(*loaded.compiled_data.module,
+                          executor_->get_config().arch, name);
   return loaded;
 }
 

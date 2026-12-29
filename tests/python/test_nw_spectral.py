@@ -22,9 +22,10 @@ import pytest
 import taichi as ti
 from taichi.nw import spectral, tensors
 from tests import test_utils
+from tests.python._nw_svd3_cases import jacobi_cases
 
 METHODS = ["closed_form", "jacobi", "hybrid", "closed_form_tight"]
-POLAR_METHODS = ["newton", "qdwh"]
+POLAR_METHODS = ["jacobi", "newton", "qdwh"]
 DTYPES = [ti.f64, ti.f32]
 TOL_EPS = 64
 
@@ -1935,10 +1936,10 @@ def _np_polar_rotation(F):
 @pytest.mark.parametrize("polar_method", POLAR_METHODS)
 def test_polar3_and_svd3_identities(dtype, polar_method):
     # Well-conditioned inputs and a graded family Q1 diag(1, k**-1/2, 1/k) Q2^T,
-    # with both polar methods (svd3 passes its method to the polar step).
+    # with every method of polar3 and svd3.
     #
-    # Domain. polar3 with "qdwh" accepts every finite F; with "newton" (and
-    # svd3's choice of route with either method) it decides on computed
+    # Domain. polar3 with "qdwh" accepts every finite F; with "jacobi" and "newton"
+    # (and svd3's choice of route with "newton" and "qdwh") it decides on computed
     # quantities: status 3 when the
     # smallest eigenvalue of the computed scaled stretch is at or below eps.
     # That eigenvalue, s_min / amax, carries an absolute error of a small
@@ -2047,6 +2048,18 @@ def test_svd3_reconstruction_orthogonality_and_rank_loss(dtype, polar_method):
         mats.append(10.0 ** rng.uniform(-2, 2) * (_random_rotation(rng) @ np.diag(rng.uniform(0.5, 2.0, 3)) @ _random_rotation(rng).T))
     for spectrum in ((2.0, 1.0, 0.0), (3.0, 0.0, 0.0), (1.5, 1.5, 0.0), (2.0, 2.0, 2.0), (3.0, 1.0, 1.0)):
         mats.append(_random_rotation(rng) @ np.diag(spectrum) @ _random_rotation(rng).T)
+    if polar_method == "jacobi":
+        mats.extend(jacobi_cases(_np(dtype)))
+        # The two smaller directions can be indistinguishable in the Gram matrix.
+        for d in (eps**0.5, eps, eps**2, 0.0):
+            for spec in ((1, d, d), (1, d, d*d), (-1, 1, d)):
+                mats.append(_random_rotation(rng) @ np.diag(spec) @ _random_rotation(rng).T)
+        parallel = np.array([[1, 1 + eps, 0], [2, 2, 1], [-3, -3, 2]])
+        mats.extend([parallel, parallel.T, np.eye(3)[::-1], rng.integers(-4, 5, size=(3, 3))])
+        for h in (1e-8, 1e8, 1e30):
+            shear = np.eye(3)
+            shear[0, 1] = h
+            mats.append(shear)
     mats += [np.zeros((3, 3)), np.diag([0.0, 2.0, 0.0]), np.diag([-1.0, 2.0, 0.5]), np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]])]
     mats = np.array(mats)
     n = len(mats)
@@ -2070,7 +2083,7 @@ def test_svd3_reconstruction_orthogonality_and_rank_loss(dtype, polar_method):
     Uk, Vk = (f.to_numpy().astype(np.float64) for f in (U, V))
     sk = s.to_numpy().astype(np.float64)
     Fd = _rounded(mats, dtype)
-    u_orth = (1 if polar_method == "newton" else 3) * TOL_EPS * eps
+    u_orth = (3 if polar_method == "qdwh" else 1) * TOL_EPS * eps
     for i in range(n):
         msg = f"matrix {i}"
         amax = np.abs(Fd[i]).max()
@@ -2078,7 +2091,7 @@ def test_svd3_reconstruction_orthogonality_and_rank_loss(dtype, polar_method):
         np.testing.assert_allclose(Uk[i].T @ Uk[i], np.eye(3), rtol=0, atol=u_orth, err_msg=msg)
         np.testing.assert_allclose(Vk[i].T @ Vk[i], np.eye(3), rtol=0, atol=TOL_EPS * eps, err_msg=msg)
         np.testing.assert_allclose((Uk[i] * sk[i]) @ Vk[i].T, Fd[i], rtol=0, atol=TOL_EPS * eps * amax, err_msg=msg)
-        # No strongly graded spectrum here: absolute errors of order eps s_max.
+        # Compare absolute errors on the scale of the largest singular value.
         sv = np.linalg.svd(Fd[i], compute_uv=False)
         np.testing.assert_allclose(sk[i], sv, rtol=0, atol=4 * TOL_EPS * eps * sv[0], err_msg=msg)
     assert np.all(sk[n - 4] == 0.0)
@@ -2669,12 +2682,12 @@ def test_decomposition_argument_errors():
             match=r"sym_expm: method must be 'closed_form_tight', 'closed_form', 'jacobi' or 'hybrid'",
         ):
             _error_kernel(lambda A, bad=bad: spectral.sym_expm(A, method=bad), M)()
-    assert inspect.signature(spectral.polar3).parameters["method"].default == "newton"
-    assert inspect.signature(spectral.svd3).parameters["method"].default == "newton"
+    assert inspect.signature(spectral.polar3).parameters["method"].default == "jacobi"
+    assert inspect.signature(spectral.svd3).parameters["method"].default == "jacobi"
     assert dict(spectral.POLAR_QDWH_ITERATIONS) == {"f32": 5, "f64": 6}
     for name, call in (("polar3", spectral.polar3), ("svd3", spectral.svd3)):
-        for bad in ("jacobi", "QDWH", 3, None):
-            with pytest.raises(ti.TaichiSyntaxError, match=rf"{name}: method must be 'newton' or 'qdwh'"):
+        for bad in ("bad", "QDWH", 3, None):
+            with pytest.raises(ti.TaichiSyntaxError, match=rf"{name}: method must be 'newton', 'qdwh' or 'jacobi'"):
                 _error_kernel(lambda A, bad=bad, call=call: call(A, method=bad), M)()
         for good in POLAR_METHODS:
             _error_kernel(lambda A, good=good, call=call: call(A, method=good), M)()
@@ -2723,3 +2736,80 @@ def test_decomposition_argument_errors():
         with_two(lambda A, x: spectral.dominant_projector(spectral.sym_eig3(A), x), M, s32)()
     with_two(lambda A, x: spectral.dominant_projector(spectral.sym_eig3(A), x), M, s64)()
     _error_kernel(lambda A: spectral.dominant_projector(spectral.sym_eig3(A), 0), M)()
+
+
+@pytest.mark.parametrize("method", spectral._METHODS)
+@test_utils.test(arch=[ti.cpu, ti.cuda])
+def test_every_method_in_a_real_function(method):
+    """Called directly in a real function, and in one that another real function calls."""
+    mat3 = ti.types.matrix(3, 3, ti.f64)
+
+    @ti.real_func
+    def lowest(A: mat3) -> ti.f64:
+        evals, _ = ti.nw.spectral.sym_eigvals3(A, method=method)
+        return evals[0]
+
+    @ti.real_func
+    def spread(A: mat3) -> ti.f64:
+        return ti.nw.spectral.sym_eig3(A, method=method).evals[2] - lowest(A)
+
+    @ti.kernel
+    def run(a: ti.f64, b: ti.f64) -> ti.types.vector(2, ti.f64):
+        A = ti.Matrix([[a, b, 0.0], [b, a, 0.0], [0.0, 0.0, a]], dt=ti.f64)
+        return ti.Vector([lowest(A), spread(A)], dt=ti.f64)
+
+    # The eigenvalues are a - b, a and a + b.
+    np.testing.assert_allclose(run(2.0, 0.5).to_numpy(), [1.5, 1.0], rtol=1e-13)
+    np.testing.assert_allclose(run(2.0, 0.0).to_numpy(), [2.0, 0.0], rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("dtype", [ti.f32, ti.f64])
+@test_utils.test(arch=[ti.cpu, ti.cuda], fast_math=False)
+def test_default_svd3_in_a_real_function(dtype, native):
+    """The factors in a real function are accurate and have the bits of those in a kernel."""
+    eps = float(np.finfo(_np(dtype)).eps)
+    cases = np.concatenate([
+        jacobi_cases(_np(dtype)),
+        np.array([np.eye(3), np.zeros((3, 3)), np.diag([1.0, eps, eps**2]), np.diag([-1.0, 1.0, 2.0]),
+                  [[1, 1 + eps, 2], [1, 1, 2], [1, 1, 2]]], dtype=_np(dtype)),
+        np.random.default_rng(83).standard_normal((40, 3, 3)).astype(_np(dtype)),
+    ])
+    n = len(cases)
+    mat3, vec3 = ti.types.matrix(3, 3, dtype), ti.types.vector(3, dtype)
+    factors = ti.types.struct(U=mat3, s=vec3, V=mat3, status=ti.i32)
+    F, U, V = (ti.Matrix.field(3, 3, dtype, shape=n) for _ in range(3))
+    s, status = ti.Vector.field(3, dtype, shape=n), ti.field(ti.i32, shape=n)
+    F.from_numpy(cases)
+
+    @ti.real_func
+    def factor(A: mat3) -> factors:
+        u, sv, v, code = spectral.svd3(A, native=ti.static(native))
+        return factors(U=u, s=sv, V=v, status=code)
+
+    @ti.kernel
+    def run():
+        for i in F:
+            r = factor(F[i])
+            U[i], s[i], V[i], status[i] = r.U, r.s, r.V, r.status
+
+    @ti.kernel
+    def run_inlined():
+        for i in F:
+            U[i], s[i], V[i], status[i] = spectral.svd3(F[i], native=ti.static(native))
+
+    run_inlined()
+    inlined = [f.to_numpy() for f in (U, s, V, status)]
+    for f in (U, s, V, status):
+        f.fill(-1)
+    run()
+    for f, want in zip((U, s, V, status), inlined):
+        assert f.to_numpy().tobytes() == want.tobytes()
+    u, sv, v = (f.to_numpy().astype(np.float64) for f in (U, s, V))
+    assert np.all(status.to_numpy() == spectral.STATUS_OK)
+    assert np.all(sv[:, :-1] >= sv[:, 1:]) and np.all(sv >= 0)
+    for i, A in enumerate(cases.astype(np.float64)):
+        tol = 32 * eps * max(abs(A).max(), 1e-30)
+        np.testing.assert_allclose((u[i] * sv[i]) @ v[i].T, A, rtol=0, atol=tol)
+        np.testing.assert_allclose(u[i].T @ u[i], np.eye(3), rtol=0, atol=32 * eps)
+        np.testing.assert_allclose(v[i].T @ v[i], np.eye(3), rtol=0, atol=32 * eps)

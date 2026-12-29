@@ -1,7 +1,11 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/program/sparse_matrix.h"
 
+#include <cstdint>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -283,6 +287,7 @@ void EigenSparseMatrix<EigenMatrix>::mmwrite(const std::string &filename) {
 
 template <class EigenMatrix>
 void EigenSparseMatrix<EigenMatrix>::build_triplets(void *triplets_adr) {
+  value_map_.clear();
   std::string sdtype = taichi::lang::data_type_name(dtype_);
   if (sdtype == "f32") {
     BUILD(32)
@@ -317,6 +322,118 @@ INSTANTIATE_SPMV(float32, ColMajor)
 INSTANTIATE_SPMV(float32, RowMajor)
 INSTANTIATE_SPMV(float64, ColMajor)
 INSTANTIATE_SPMV(float64, RowMajor)
+
+template <class EigenMatrix>
+void EigenSparseMatrix<EigenMatrix>::set_value_map(const int32 *offsets,
+                                                   int64 num_offsets) {
+  if (!matrix_.isCompressed()) {
+    throw std::invalid_argument("the matrix must be compressed");
+  }
+  const int64 nnz = matrix_.nonZeros();
+  if (num_offsets != nnz) {
+    throw std::invalid_argument(fmt::format(
+        "offsets has {} elements; the matrix has {} nonzeros", num_offsets,
+        nnz));
+  }
+  if (nnz > 0 && (offsets == nullptr ||
+                  reinterpret_cast<std::uintptr_t>(offsets) % alignof(int32))) {
+    throw std::invalid_argument("offsets must be non-null and aligned");
+  }
+  // Check the private copy, not the caller's array.
+  std::vector<int32> map(offsets, offsets + nnz);
+  std::vector<char> seen(nnz, 0);
+  for (int64 k = 0; k < nnz; ++k) {
+    const int32 offset = map[k];
+    if (offset < 0 || offset >= nnz) {
+      throw std::invalid_argument(fmt::format(
+          "offsets[{}] = {} lies outside [0, {})", k, offset, nnz));
+    }
+    if (seen[offset]) {
+      throw std::invalid_argument(
+          fmt::format("offsets[{}] = {} repeats an offset", k, offset));
+    }
+    seen[offset] = 1;
+  }
+  value_map_ = std::move(map);
+}
+
+template <class EigenMatrix>
+void EigenSparseMatrix<EigenMatrix>::scatter_values(Program *prog,
+                                                    const Ndarray *values) {
+  using Scalar = typename EigenMatrix::Scalar;
+  if (prog == nullptr || values == nullptr) {
+    throw std::invalid_argument("scatter_values needs a program and values");
+  }
+  // A deleted or foreign handle may dangle: compare its address before any
+  // read. The binding holds the GIL, so Python cannot delete it meanwhile.
+  if (!prog->owns_ndarray(values)) {
+    throw std::invalid_argument("values is not a live ndarray of this program");
+  }
+  if (!arch_is_cpu(prog->compile_config().arch)) {
+    throw std::invalid_argument("scatter_values reads values on the CPU only");
+  }
+  // SparseMatrix::get_data_type hides the free template inside the class.
+  if (values->dtype != ::taichi::lang::get_data_type<Scalar>() ||
+      values->shape.size() != 1) {
+    throw std::invalid_argument(
+        "values must be a scalar vector of the matrix's scalar type");
+  }
+  const int64 count = values->get_nelement();
+  const Scalar *source = nullptr;
+  if (count) {
+    source = reinterpret_cast<const Scalar *>(
+        prog->get_ndarray_data_ptr_as_int(values));
+  }
+  scatter_host_values(source, count);
+}
+
+template <class EigenMatrix>
+void EigenSparseMatrix<EigenMatrix>::scatter_host_values(
+    const typename EigenMatrix::Scalar *source,
+    int64 count) {
+  using Scalar = typename EigenMatrix::Scalar;
+  if (!matrix_.isCompressed()) {
+    throw std::invalid_argument("the matrix must be compressed");
+  }
+  const int64 nnz = matrix_.nonZeros();
+  if (static_cast<int64>(value_map_.size()) != nnz) {
+    throw std::invalid_argument("no value map is set for this pattern");
+  }
+  if (count != nnz) {
+    throw std::invalid_argument(
+        fmt::format("values has {} elements; the matrix has {} nonzeros",
+                    count, nnz));
+  }
+  if (nnz == 0) {
+    return;
+  }
+  if (source == nullptr ||
+      reinterpret_cast<std::uintptr_t>(source) % alignof(Scalar)) {
+    throw std::invalid_argument("values has no aligned host address");
+  }
+  // The map is a checked permutation of [0, nnz) and nnz is unchanged.
+  Scalar *target = matrix_.valuePtr();
+  const int32 *map = value_map_.data();
+  for (int64 k = 0; k < nnz; ++k) {
+    target[map[k]] = source[k];
+  }
+}
+
+#define INSTANTIATE_VALUE_MAP(type, storage)                         \
+  template void                                                      \
+  EigenSparseMatrix<Eigen::SparseMatrix<type, Eigen::storage>>::     \
+      set_value_map(const int32 *offsets, int64 num_offsets);        \
+  template void                                                      \
+  EigenSparseMatrix<Eigen::SparseMatrix<type, Eigen::storage>>::     \
+      scatter_values(Program *prog, const Ndarray *values);           \
+  template void                                                      \
+  EigenSparseMatrix<Eigen::SparseMatrix<type, Eigen::storage>>::     \
+      scatter_host_values(const type *source, int64 count);
+
+INSTANTIATE_VALUE_MAP(float32, ColMajor)
+INSTANTIATE_VALUE_MAP(float32, RowMajor)
+INSTANTIATE_VALUE_MAP(float64, ColMajor)
+INSTANTIATE_VALUE_MAP(float64, RowMajor)
 
 std::unique_ptr<SparseMatrix> make_sparse_matrix(
     int rows,

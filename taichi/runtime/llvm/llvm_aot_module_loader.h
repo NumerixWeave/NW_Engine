@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #pragma once
 
 #include "taichi/aot/module_loader.h"
@@ -14,6 +16,14 @@ namespace LLVM {
 TI_DLL_EXPORT void allocate_aot_snode_tree_type(aot::Module *aot_module,
                                                 aot::Field *aot_field,
                                                 uint64 *result_buffer);
+
+// Raises an error if the target triple of the LLVM module of AOT kernel `name`
+// belongs to another architecture than `arch`. The AOT metadata does not record
+// the architecture a kernel was compiled for; the triple does. A module that
+// names no architecture is accepted.
+TI_DLL_EXPORT void check_aot_kernel_target(const llvm::Module &module,
+                                           Arch arch,
+                                           const std::string &name);
 
 class LlvmAotModule final : public aot::Module {
  public:

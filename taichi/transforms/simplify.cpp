@@ -1,3 +1,5 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
@@ -80,7 +82,7 @@ class BasicBlockSimplify : public IRVisitor {
           auto bstmt_ = bstmt->as<GlobalLoadStmt>();
           bool same = stmt->src == bstmt_->src;
           if (same) {
-            // no store to the var?
+            // no store to the var? A deactivation of its cell sets it to zero.
             bool has_store = false;
             auto advanced_optimization = config.advanced_optimization;
             for (int j = i + 1; j < current_stmt_id; j++) {
@@ -90,7 +92,11 @@ class BasicBlockSimplify : public IRVisitor {
                   has_store = true;
                   break;
                 }
-                if (block->statements[j]->is<GlobalStoreStmt>()) {
+                auto *between = block->statements[j].get();
+                if (between->is<GlobalStoreStmt>() ||
+                    between->is<AtomicOpStmt>() ||
+                    between->is<FuncCallStmt>() ||
+                    irpass::analysis::may_deactivate(between, stmt->src)) {
                   has_store = true;
                 }
                 continue;
@@ -107,7 +113,8 @@ class BasicBlockSimplify : public IRVisitor {
                          else if (auto func_call = s->cast<FuncCallStmt>())
                            return true;
                          else
-                           return false;
+                           return irpass::analysis::may_deactivate(s,
+                                                                   stmt->src);
                        })
                        .empty()) {
                 has_store = true;

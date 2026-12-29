@@ -1,7 +1,10 @@
+// Modified for NW Engine by Shmuel Osovski, 2026. See CHANGELOG.md.
+
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/analysis.h"
+#include "taichi/ir/type_factory.h"
 #include "taichi/ir/visitors.h"
 #include "taichi/program/program.h"
 
@@ -31,6 +34,60 @@ bool demotable_axis_load(Stmt *stmt) {
   }
   return true;
 }
+
+bool is_i32_one(Stmt *stmt) {
+  auto *constant = stmt->cast<ConstStmt>();
+  return constant && constant->val.dt->is_primitive(PrimitiveTypeID::i32) &&
+         constant->val.val_int32() == 1;
+}
+
+// The statement whose value the loop bound |bound| has, behind casts to the
+// type the operand already has and i32 multiplications by 1. The frontend
+// generates both, and they are still there if the IR was not simplified.
+Stmt *strip_identity_ops(Stmt *bound) {
+  while (true) {
+    if (auto *unary = bound->cast<UnaryOpStmt>();
+        unary && unary->is_cast() &&
+        unary->cast_type == unary->operand->ret_type) {
+      bound = unary->operand;
+      continue;
+    }
+    if (auto *binary = bound->cast<BinaryOpStmt>();
+        binary && binary->op_type == BinaryOpType::mul) {
+      if (is_i32_one(binary->lhs) &&
+          binary->rhs->ret_type->is_primitive(PrimitiveTypeID::i32)) {
+        bound = binary->rhs;
+        continue;
+      }
+      if (is_i32_one(binary->rhs) &&
+          binary->lhs->ret_type->is_primitive(PrimitiveTypeID::i32)) {
+        bound = binary->lhs;
+        continue;
+      }
+    }
+    return bound;
+  }
+}
+
+// The position in the kernel's argument struct of the i32 that |bound| loads,
+// or an empty vector if |bound| is anything else. Members of an argument pack
+// are excluded: they are not stored in the argument struct.
+std::vector<int> get_bound_arg_index(Stmt *bound) {
+  if (auto *shape = bound->cast<ExternalTensorShapeAlongAxisStmt>()) {
+    std::vector<int> index = shape->arg_id;
+    index.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
+    index.push_back(shape->axis);
+    return index;
+  }
+  if (auto *arg = bound->cast<ArgLoadStmt>()) {
+    if (!arg->is_ptr && arg->create_load && arg->arg_depth == 0 &&
+        arg->ret_type->is_primitive(PrimitiveTypeID::i32)) {
+      return arg->arg_id;
+    }
+  }
+  return {};
+}
+
 class SquashPtrOffset : public IRVisitor {
  public:
   SquashPtrOffset() {
@@ -104,18 +161,22 @@ class Offloader {
         } else {
           offloaded->block_dim = s->block_dim;
         }
-        if (auto val = s->begin->cast<ConstStmt>()) {
+        Stmt *begin = strip_identity_ops(s->begin);
+        if (auto val = begin->cast<ConstStmt>()) {
           offloaded->const_begin = true;
           offloaded->begin_value = val->val.val_int32();
         } else {
+          offloaded->begin_arg_index = get_bound_arg_index(begin);
           offloaded_ranges.begin_stmts.insert(
               std::make_pair(offloaded.get(), s->begin));
         }
 
-        if (auto val = s->end->cast<ConstStmt>()) {
+        Stmt *end = strip_identity_ops(s->end);
+        if (auto val = end->cast<ConstStmt>()) {
           offloaded->const_end = true;
           offloaded->end_value = val->val.val_int32();
         } else {
+          offloaded->end_arg_index = get_bound_arg_index(end);
           if ((arch == Arch::opengl || arch == Arch::vulkan ||
                arch == Arch::gles || arch == Arch::metal) &&
               demotable_axis_load(s->end)) {
@@ -676,8 +737,9 @@ void insert_gc(IRNode *root, const CompileConfig &config) {
   TI_ASSERT(kernel);
   std::vector<std::pair<int, std::vector<SNode *>>> gc_statements;
   for (int i = 0; i < (int)b->statements.size(); i++) {
-    auto snodes =
-        irpass::analysis::gather_deactivations(b->statements[i].get());
+    // Deactivations in called real functions recycle cells as well.
+    auto snodes = irpass::analysis::gather_deactivations_with_calls(
+        b->statements[i].get());
     gc_statements.emplace_back(
         std::make_pair(i, std::vector<SNode *>(snodes.begin(), snodes.end())));
   }
