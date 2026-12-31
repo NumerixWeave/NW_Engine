@@ -1,5 +1,5 @@
 # Copyright 2026 Shmuel Osovski. Licensed under the Apache License, Version 2.0.
-"""Tests of meshpatch that need NumPy only."""
+"""Tests of meshpatch using NumPy and pytest without Taichi."""
 import itertools
 import json
 from pathlib import Path

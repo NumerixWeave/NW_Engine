@@ -121,7 +121,7 @@ def test_matches_elimination_of_the_coupled_system(dtype, n, m, k):
         ref = _eliminated(J[p], A[p], B[p], D[p])
         Z = np.linalg.solve(J[p], D[p])
         cond = np.linalg.cond(J[p])
-        # Rounding of the solve grows with n and cond(J); the products add m n terms of |B| |Z|.
+        # Rounding of the solve grows with n and cond(J). Each entry of BZ sums n products.
         scale = np.abs(A[p]).max() + n * np.abs(B[p]).max() * np.abs(Z).max()
         bound = 64 * (n + 2) * eps * cond * scale
         assert np.abs(C[p] - ref).max() <= bound, (p, np.abs(C[p] - ref).max(), bound)

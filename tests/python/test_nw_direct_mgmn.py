@@ -177,8 +177,8 @@ def _asymmetric_exit(rank, indices, n, options, values, b, x):
                 with solver:
                     assert solver.analyse(values) == solver.factorise(values) == 0
                     raise ValueError("local failure")
-            # Supply the missing participant after local exit so MPI can
-            # report a phase mismatch without aborting the entire launcher.
+            # Supply the missing rank so the collective completes and the solver can report the
+            # phase mismatch.
             with pytest.raises(TaichiRuntimeError, match="mismatched"):
                 with _direct._gate(options["reduce_max"], rank, "close"):
                     pass

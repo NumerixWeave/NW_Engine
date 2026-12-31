@@ -23,9 +23,9 @@ ROWS = (
     "plastic",
     "hourglass",
 )
-# TI_* settings the worker chooses itself. They are removed from the worker
-# environment because Taichi lets TI_* variables override ti.init arguments;
-# every other TI_* variable (a compiler switch, for example) is passed through.
+# Clear these settings because TI_ARCH can override the requested backend.
+# Other TI_* variables, such as compiler switches, are passed through, except those in
+# CONTROLLED_TI_PLASTIC for the plastic row.
 CONTROLLED_TI = (
     "TI_ARCH",
     "TI_DEFAULT_FP",

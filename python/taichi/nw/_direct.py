@@ -295,7 +295,7 @@ class DirectSolver:
     field without offset. Fields flatten in C order with components last.
     Keep their trees alive through use. CUDA borrows the storage directly.
     Eigen inserts entries individually during analysis, then refreshes in
-    bulk. Older binaries without the relevant scatter binding refresh
+    bulk. Binaries without the relevant scatter binding refresh
     that operand kind one entry at a time.
 
     Construction snapshots the pattern on the host and in device i32 arrays.

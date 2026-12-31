@@ -527,7 +527,7 @@ class _ViewLaunches:
     ``Kernel.launch_kernel`` makes a context and sets every argument in every
     call. On the host this costs more than the rest of the launch once a
     kernel has a few arrays. A context kept here has its arrays set, and a
-    launch sets only the numbers that differ from those it was last given.
+    launch sets a number again only if its Python object changes.
 
     ``state`` is ``(kernel, numbers, views, free)``: the compiled kernel the
     rest belongs to, the ``(position, launch index, type, setter name)`` of
@@ -1300,7 +1300,8 @@ class Kernel:
         return self.launch_kernel(kernel_cpp, *args)
 
     def _launch_instance(self, key, *args, views=None):
-        """Call the kernel with ``args`` without looking its instance up: ``key`` is what ``ensure_compiled`` gave.
+        """Call the kernel with ``args``, using the instance ``key`` from ``ensure_compiled``
+        instead of selecting it from the arguments.
 
         For a caller that keeps the arguments of an earlier call. ``args`` are
         all arguments in order, and every one that takes part in the choice of

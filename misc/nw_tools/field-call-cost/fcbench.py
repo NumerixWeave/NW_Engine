@@ -123,7 +123,8 @@ def plain_calls(x, y, out, fp, scalar):
 def ladder_calls(x, y, out, fp, element_shape, n):
     """``{name: (call, templates, arrays, scalars)}``: ``y <- x`` with other arguments or another loop bound.
 
-    Added arguments are not read. Every kernel does the same work per element.
+    Most variants copy x to y. The runtime-bound variant reads its count, and views_coefficients
+    computes a weighted sum.
     """
 
     @ti.kernel
@@ -283,8 +284,9 @@ def reduction_calls(x, y, out, fp, element_shape, n):
 class LaunchStub:
     """Replaces the ways into a Taichi kernel by a recorder while active.
 
-    A public operation called inside does all its checks and forms its kernel
-    arguments, and launches nothing. ``name`` is the kernel function of the
+    An operation called inside does its checks and forms its arguments, but launches nothing.
+    The recorder intercepts positional kernel calls only. Calls with ``views=`` raise TypeError.
+    ``name`` is the kernel function of the
     last launch it asked for, ``args`` are the arguments and ``launch()``
     makes that launch, through the way the operation took.
     """
@@ -450,8 +452,8 @@ def replaced(cls, attributes):
 def kernel_entries():
     """``{name: function}``: the methods through which a call enters a Taichi kernel.
 
-    ``_launch_instance`` takes the key of a compiled instance and skips its
-    lookup; an engine without it has ``__call__`` only.
+    ``_launch_instance`` selects the compiled instance by key instead of examining the
+    arguments. Engines without it use ``__call__``.
     """
     methods = vars(ti.lang.kernel_impl.Kernel)
     return {name: methods[name] for name in ("__call__", "_launch_instance") if name in methods}

@@ -19,9 +19,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 ROWS = ("svk", "spectral", "fiber-store", "fiber-acoustic", "svk-deck")
 EPS = np.finfo(np.float64).eps
-# TI_* settings the workers choose themselves. They are removed from the worker
-# environment because Taichi lets TI_* variables override ti.init arguments;
-# every other TI_* variable is passed through.
+# Clear these settings because TI_ARCH can override the requested backend. Set TI_CACHE_HOME per
+# worker.
+# Other TI_* variables, such as compiler switches, are passed through.
 CONTROLLED_TI = (
     "TI_ARCH",
     "TI_OFFLINE_CACHE",

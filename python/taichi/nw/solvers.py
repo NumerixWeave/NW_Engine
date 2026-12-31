@@ -96,10 +96,11 @@ states that are not the result of a factorization; ``STATUS_UNINITIALIZED``
 ``ok`` is false for it. -1, 0 and 2 mean the same in every ``ti.nw`` module;
 1 and 3 are local to this module. The module also exports the codes unique
 across modules that the local algorithms return: ``STATUS_ITERATION_LIMIT``
-16 (iteration limit reached with the residual norm above the tolerance),
+16 (iteration limit reached before convergence),
 ``STATUS_LINE_SEARCH_FAILED`` 17 (no step length met the decrease rule),
-``STATUS_OUTSIDE_BOUNDS`` 18 (seed outside the bounds, or no step length kept
-the iterate inside them) and ``STATUS_SINGULAR`` 19 (singular matrix). The
+``STATUS_OUTSIDE_BOUNDS`` 18 (invalid parameters, zero projection mass, a seed outside
+the bounds, or no step length that stays inside them)
+and ``STATUS_SINGULAR`` 19 (singular matrix). The
 local algorithms ``local_newton``, ``local_newton_tangent``,
 ``condense_tangent`` and ``condense_tangent_apply`` never return 1 or 3: a factor status
 ``STATUS_ZERO_PIVOT`` reaches their status as ``STATUS_SINGULAR``, while the
@@ -577,7 +578,7 @@ def _small_direction(J, r, n, dt):
     ``|R_kk| > tol * cs_k``, and the elimination of ``R`` with the right-hand
     side ``D_r^{-1} r`` gives the solution without column scaling. The work is
     ``n`` reciprocals of row maxima and ``n`` of pivots, against about
-    ``n^2 + 3n`` divisions in the factorization and ``3n`` in the solve of
+    ``3n^2 + n`` divisions in the factorization and ``3n`` in the solve of
     the native body; the results differ from it by rounding only (``eq`` is
     1 there to within an ulp, and products replace quotients).
 
@@ -905,8 +906,8 @@ def _newton_loop(
                 fstatus = s_small
                 p = p_small
                 # For n = 1 the small step always decides. For n of 2 and 3 a
-                # finite J can need this branch: a row whose largest entry is
-                # subnormal has no finite reciprocal, and lu_factor solves it.
+                # finite J can need this branch if a row maximum is so small that its reciprocal
+                # overflows.
                 if _impl.static(n > 1):
                     if exact == 0:
                         fallback = lu_factor(J)
@@ -1265,11 +1266,12 @@ def local_newton(
 
     when ``F_c`` has ``STATUS_OK`` and ``x`` is finite and, with bounds,
     within them; otherwise ``x = x_c``. ``R`` is not evaluated at ``x``.
-    Stopping at ``x_c`` leaves an error up to about ``tol / ||J||`` that
-    jumps wherever the iteration count changes between neighbouring
-    inputs; after the update the error is of second order in ``||r_c||``,
-    so the returned root varies smoothly with the inputs to rounding.
-    ``polish=False`` returns ``x_c``.
+    Near a regular root the first-order error at ``x_c`` is at most about ``tol * ||J^{-1}||``.
+    A full Newton step reduces the error to second order in ``||r_c||`` for a smooth residual.
+    Without this step the error can jump where the iteration count changes between
+    neighbouring inputs. Near a regular root and for a smooth residual, polishing reduces
+    these jumps to second order in ``tol``, which is rounding error once ``tol`` is small
+    enough. ``polish=False`` returns ``x_c``.
 
     Returns ``(x, rho, status, iters)``, with ``return_factor=True``
     ``(x, rho, status, iters, factor)``:
@@ -1280,8 +1282,7 @@ def local_newton(
     * ``rho``: ``||R(x_k)||`` at the last iterate ``x_k`` of steps 1 to 6
       (never a rejected trial). With ``STATUS_OK`` that is ``||r_c|| <= tol``, the
       norm that met the test; with the polish it is the norm before the
-      update, an upper bound in practice of ``||R(x)||`` (which is of second
-      order), not ``||R(x)||`` itself.
+      update. The solver does not check the residual after polishing.
     * ``status``: an i32 code above; the polish never changes it.
     * ``iters`` (i32): the number of iterations that reached step 2, the
       Jacobian evaluations of the iteration; the evaluation at ``x_c`` for
@@ -1309,7 +1310,7 @@ def local_newton(
     ``lu_factor`` in exact arithmetic, with ``n`` reciprocals of row maxima
     and ``n`` of pivots in place of the divisions of the native bodies: the
     statuses are those above and ``p_k`` differs from ``lu_solve``'s by
-    rounding. For a finite ``J_k`` where a reciprocal or a component of
+    rounding. For n = 2 or 3 and a finite ``J_k`` where a reciprocal or a component of
     ``p_k`` is not finite (entries near the bottom of the exponent range,
     or a zero pivot), that iteration uses ``lu_factor`` and ``lu_solve``.
     For ``n`` of 4 or 5 without ``return_factor``, steps 2 and 3 are one
@@ -1577,8 +1578,10 @@ def _run_newton(
 ):
     """Check the operands of ``local_newton`` and run the iteration.
 
-    Returns ``(x, rho, status, iters, factor, C, tangent_status)``, None for
-    what the call has not. ``tangent_shape`` is ``(0, 0)`` without a tangent.
+    Returns ``(x, rho, status, iters, factor, C, tangent_status)``. The row-scaled solver
+    returns ``None`` for ``factor``. The other solvers return ``None`` for ``C`` and
+    ``tangent_status``. Without a tangent, ``tangent_shape`` is ``(0, 0)`` and the
+    row-scaled solver returns a zero matrix and ``STATUS_UNINITIALIZED`` for these two.
     """
     flags = (("accept_failed_step", accept_failed_step), ("return_factor", return_factor), ("polish", polish))
     for flag_name, flag in flags:

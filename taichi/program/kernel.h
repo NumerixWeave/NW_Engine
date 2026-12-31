@@ -21,6 +21,9 @@ class TI_DLL_EXPORT Kernel : public Callable {
   std::vector<SNode *> no_activate;
 
   bool cuda_ptx_safe{false};
+  // Set with the cache key: the kernel, or a real function it reaches, calls a
+  // function of a shared library, so its code is valid in this process only.
+  bool calls_shared_object{false};
   bool is_accessor{false};
 
   Kernel(Program &program,

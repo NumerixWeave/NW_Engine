@@ -40,7 +40,7 @@ class KernelLauncher : public LLVM::KernelLauncher {
   // CUDA memory pool. The pool also holds the fields and returns its unused
   // memory to the driver at every synchronization once it has more than its
   // release threshold. When the fields fill the pool, a small allocation per
-  // launch made the driver map and release a block each time, which took
+  // launch would make the driver map and release a block each time, which takes
   // milliseconds.
   //
   // One buffer serves any number of launches in flight: the copy of the

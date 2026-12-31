@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "taichi/ir/external_bitcode.h"
 #include "taichi/ir/ir.h"
 #include "taichi/ir/nw_tensor_ops.h"
 #include "taichi/ir/offloaded_task_type.h"
@@ -10,6 +11,7 @@
 #include "taichi/rhi/device.h"
 #include "taichi/ir/mesh.h"
 
+#include <memory>
 #include <optional>
 
 namespace taichi::lang {
@@ -672,9 +674,12 @@ class ExternalFuncCallStmt : public Stmt,
   enum Type { SHARED_OBJECT = 0, ASSEMBLY = 1, BITCODE = 2 };
 
   Type type;
-  void *so_func;            // SHARED_OBJECT
-  std::string asm_source;   // ASM
-  std::string bc_filename;  // BITCODE
+  void *so_func;                                   // SHARED_OBJECT
+  std::string asm_source;                          // ASM
+  std::shared_ptr<const ExternalBitcode> bitcode;  // BITCODE
+  // Hash of |bitcode|, registered as a field in its place: two calls are equal
+  // if the content is, whichever objects hold it.
+  std::string bc_hash;
   std::string bc_funcname;  // BITCODE
   std::vector<Stmt *> arg_stmts;
   std::vector<Stmt *> output_stmts;  // BITCODE doesn't use this
@@ -682,14 +687,15 @@ class ExternalFuncCallStmt : public Stmt,
   ExternalFuncCallStmt(Type type,
                        void *so_func,
                        std::string asm_source,
-                       std::string bc_filename,
+                       std::shared_ptr<const ExternalBitcode> bitcode,
                        std::string bc_funcname,
                        const std::vector<Stmt *> &arg_stmts,
                        const std::vector<Stmt *> &output_stmts)
       : type(type),
         so_func(so_func),
         asm_source(asm_source),
-        bc_filename(bc_filename),
+        bitcode(std::move(bitcode)),
+        bc_hash(this->bitcode ? this->bitcode->hash : std::string()),
         bc_funcname(bc_funcname),
         arg_stmts(arg_stmts),
         output_stmts(output_stmts) {
@@ -717,7 +723,7 @@ class ExternalFuncCallStmt : public Stmt,
   TI_STMT_DEF_FIELDS(type,
                      so_func,
                      asm_source,
-                     bc_filename,
+                     bc_hash,
                      bc_funcname,
                      arg_stmts,
                      output_stmts);

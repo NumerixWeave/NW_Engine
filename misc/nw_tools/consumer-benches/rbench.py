@@ -18,9 +18,9 @@ from callers import build, setup
 
 ROWS = ("damage-split", "damage-principal", "tisolvers-invsqrt", "tisolvers-vcycle",
         "yld-value", "yld-gradient", "yld-hessian", "symeig-principal", "symeig-values")
-# TI_* settings the workers choose themselves. They are removed from the worker
-# environment because Taichi lets TI_* variables override ti.init arguments;
-# every other TI_* variable is passed through.
+# Clear these settings because TI_ARCH can override the requested backend. Set TI_CACHE_HOME per
+# worker.
+# Other TI_* variables, such as compiler switches, are passed through.
 CONTROLLED_TI = ("TI_ARCH", "TI_OFFLINE_CACHE", "TI_OFFLINE_CACHE_FILE_PATH",
                  "TI_FAST_MATH", "TI_DEFAULT_FP")
 

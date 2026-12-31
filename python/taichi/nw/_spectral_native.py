@@ -2,10 +2,8 @@
 # Version 2.0; see LICENSE.
 """The spectral functions of a decomposition as functions of its members.
 
-A native body takes the members of a ``SymEig3`` as three operands. Each
-function here builds the ``SymEig3`` from them and calls the public function,
-so the table of generated bodies names a function of plain operands while the
-public functions keep their type.
+Native bodies pass the three members of a ``SymEig3`` separately. Consumers rebuild the
+decomposition. ``sym_eig3`` returns its members.
 """
 
 from taichi.lang.expr import Expr

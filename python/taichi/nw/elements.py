@@ -2,12 +2,9 @@
 # Version 2.0; see LICENSE.
 """Element operations, called inside kernels and ``ti.func``.
 
-Scope: the isoparametric map, gathering nodal values to an element and
-interpolating them and their gradients at quadrature points, scattering
-element forces to nodes, element stiffness and mass blocks, lumping,
-hourglass control, surface, cohesive and face operations, matrix-free
-element products, stable time-step and thermal bounds, and transfer between
-polynomial orders.
+Scope: isoparametric maps, nodal gathers, gradients and force assembly, stiffness, mass and
+diffusion blocks, matrix application, surface frames, face jumps and actions, dilatation and
+characteristic lengths.
 
 Operations of this version (inline Taichi code on every backend; some take
 ``native=`` for a native body of the same arithmetic):
@@ -123,8 +120,7 @@ Conventions shared by every operation of the module:
   taken left to right in the order of their index.
 * Symmetric second-order tensors as 6-vectors and fourth-order tensors as 6x6
   matrices use the pair order of :data:`taichi.nw.tensors.MANDEL_PAIRS`
-  (``xx, yy, zz, xy, xz, yz``). An operation that takes or returns another
-  layout (Voigt, engineering shear) says so in its name.
+  (``xx, yy, zz, xy, xz, yz``). Some operations select a Voigt layout through ``storage``.
 * Index conventions: row ``a`` of a local nodal matrix is local node ``a``;
   a gradient ``G[i, j]`` is ``d v_i / d X_j`` (row: component, column:
   direction), so the deformation gradient is ``I + G`` of the displacement.
@@ -407,13 +403,20 @@ def isoparametric_map(X_el, dN_dxi, rtol=None, *, native=False):
       ``[0, 1]`` (Hadamard), is 1 for orthogonal columns and does not change
       when the element is scaled, so a micron-sized element passes like a
       metre-sized one and a thin but well-shaped element passes; it measures
-      how close the three reference directions are to a plane. ``detJ = 0``
-      is singular for every ``rtol >= 0``. The column norms are formed from
-      squares: entries of ``J`` below about ``1e-19`` (f32) or ``1e-154``
-      (f64) in magnitude underflow, and the element reads as singular;
+      how close the three reference directions are to a plane. For entries
+      smaller in magnitude than about 1.1e-19 (f32) or 1.5e-154 (f64),
+      the squares can be subnormal or zero. If all three squares vanish,
+      the column norm is zero and any nonzero determinant passes the
+      singularity test. For a sufficiently small element the determinant
+      itself rounds to zero and the element reads as singular. For ``J = s I``
+      this happens below ``s`` of about 2.3e-13 (f32) or 2.8e-103 (f64) where
+      subnormals are flushed, and 8.9e-16 or 1.35e-108 otherwise. Overflow
+      can make the threshold infinite, so every finite determinant reads
+      as singular, or NaN after multiplication by zero, so even a zero
+      determinant passes.
     * ``STATUS_INVERTED`` (20): ``detJ < 0`` (inverted element, or nodes
-      numbered with the opposite orientation); a zero ``detJ`` is
-      ``STATUS_SINGULAR``, never ``STATUS_INVERTED``;
+      numbered with the opposite orientation). A zero determinant never gives
+      ``STATUS_INVERTED``.
     * ``STATUS_OK`` (0) otherwise.
 
     Results by status: ``detJ`` is always the computed determinant (NaN or
@@ -812,8 +815,8 @@ def scalar_diffusion_row(dN, dN_a, weight):
     When to use rows, and the loop around them, is described at
     :func:`scalar_mass_row`. Storing row a as column a needs a symmetric M.
     Without ``fast_math`` the entries (a, b) and (b, a) of two rows have the
-    same bits for a scalar weight; for a matrix, and in f32 on CUDA, they
-    agree to rounding. No status: nonfinite values pass through.
+    same bits for a scalar weight, except in f32 on CUDA, where they agree
+    to rounding. For a symmetric matrix they agree to rounding. No status: nonfinite values pass through.
     """
     name = "scalar_diffusion_row"
     G, g, (n, d), dt = _row_operands(name, "dN", dN, dN_a, 2, lambda shape: shape[1:])

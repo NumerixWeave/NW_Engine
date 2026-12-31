@@ -156,8 +156,9 @@ class IRPrinter : public IRVisitor {
       extras += fmt::format("so {:x} ", (uint64)stmt->so_func);
     } else if (!stmt->asm_source.empty()) {
       extras += fmt::format("asm \"{}\" ", stmt->asm_source);
-    } else {
-      extras += fmt::format("bc {}:{} ", stmt->bc_filename, stmt->bc_funcname);
+    } else if (stmt->bitcode) {
+      extras +=
+          fmt::format("bc {}:{} ", stmt->bitcode->label(), stmt->bc_funcname);
     }
     extras += "inputs=";
     for (auto &arg : stmt->arg_stmts) {
@@ -942,7 +943,7 @@ class IRPrinter : public IRVisitor {
     } else if (!stmt->asm_source.empty()) {
       print("asm \"{}\"", stmt->asm_source);
     } else {
-      print("bc {}:{}", stmt->bc_filename, stmt->bc_funcname);
+      print("bc {}:{}", stmt->bitcode->label(), stmt->bc_funcname);
     }
     print(" (inputs=");
     for (auto &s : stmt->args) {

@@ -31,15 +31,13 @@ modules and is allocated here, from 16 on:
   without meeting its tolerance (``ti.nw.solvers``).
 * ``STATUS_LINE_SEARCH_FAILED`` 17: a line search found no acceptable step
   (``ti.nw.solvers``).
-* ``STATUS_OUTSIDE_BOUNDS`` 18: the seed of an iteration is outside the
-  bounds given by the caller, or no step length the operation tries keeps the
-  iterate inside them; no iterate is ever moved outside or clamped
-  (``ti.nw.solvers``).
+* ``STATUS_OUTSIDE_BOUNDS`` 18 reports invalid parameters, zero projection mass,
+  inadmissible inputs or failure to stay within bounds.
 * ``STATUS_SINGULAR`` 19: a matrix singular to working accuracy under the
   operation's test. In ``ti.nw.tensors.inverse3_det``, the determinant is zero
   or negative with ``require_positive=True``. In ``ti.nw.elements``, an element map whose Jacobian has
-  ``|det J| <= rtol * prod_k ||J[:, k]||`` (a zero determinant is always
-  singular). In ``ti.nw.solvers``, a Jacobian or local block whose LU
+  ``|det J| <= rtol * prod_k ||J[:, k]||``. In ``ti.nw.solvers``, a Jacobian or local block
+  whose LU
   factorization met a zero or below-threshold pivot: ``local_newton``,
   ``local_newton_tangent`` (its status or its tangent status),
   ``condense_tangent`` and ``condense_tangent_apply`` return 19 where the
@@ -134,9 +132,9 @@ def status_name(code, module=None):
 
     ``module`` (``"solvers"``, ``"spectral"``, a full module name or the module
     itself) selects the meaning of the module-local codes 1 and 3; without it
-    their name lists both meanings. A code without a name, an unknown module
-    or a value that is not an integer gives ``"unknown status <code>"``; the
-    function never raises.
+    their name lists both meanings. Shared codes ignore the module. Unknown codes,
+    local codes with an unknown module and noninteger values give ``"unknown status <code>"``
+    without raising an exception.
     """
     try:
         value = int(code)

@@ -15,9 +15,8 @@ compiler joins pairs of f32 operations into packed ones (``mul.rn.f32x2``
 followed by ``add.rn.f32x2``), and it chooses the pairs by what surrounds the
 arithmetic, so an inlined body, a body kept as a call and the inline form are
 packed differently. The packed pairs do not always give the last bits of the
-separate operations; a product fused into its sum explains the size of the
-differences. Every entry is held to ``FUSED_BOUND`` units of rounding of the
-sum of the magnitudes of its terms, the statuses to equality.
+separate operations. Term-based comparisons use ``FUSED_BOUND`` units of rounding of the sum of
+term magnitudes. Other results use operand bounds or invariants. Statuses must match.
 
 ``"fast"``: with fast math, the bound of the row in the same unit.
 """
@@ -106,7 +105,8 @@ def fixtures(entry, fp):
 
 
 def inputs(entry, fp, exact):
-    """``(operands as arrays of fp, expected results of the fixtures)``: REGULAR regular points,
+    """Return operands and fixture results. Status operands use int32 and the rest use fp.
+    Order: REGULAR regular points,
     then the fixtures, then the failures, then the points of the row; those it has for the
     comparison without fast math only when ``exact``."""
     base_points = regular(entry, REGULAR)
@@ -215,9 +215,8 @@ def compare(entry, data, answers, inline, native, mode, magnitudes=None, v=0):
     statuses = 0
     for (result, signature), a, b in zip(entry["outputs"], inline, native):
         if signature == "i":
-            # Statuses: the same in both forms. Where the arithmetic may round differently this is
-            # a property of these operands, none of which has a tested value within rounding of
-            # its test.
+            # Statuses must match except where fast math removes a documented non-finite
+            # contribution.
             apart = np.zeros(n, bool)
             if mode == "fast" and reference == "terms":
                 written, folded = (magnitudes[f"{v}/{result}/{key}"] for key in ("value", "folded"))
@@ -244,10 +243,8 @@ def compare(entry, data, answers, inline, native, mode, magnitudes=None, v=0):
         if mode != "bits" and result in entry.get("fast_free", ()):
             continue
         if mode == "bits":
-            # The same arithmetic in the same order: the same bits wherever the value is a
-            # number, infinities and signed zeros included, also in the results of a
-            # failure. Only the payload of a computed NaN is left to the processor; it is
-            # a NaN in both forms or in neither.
+            # Bits must match except for computed NaN payloads and zero signs allowed by
+            # zero_sign. Fixed fills must match exactly.
             if result in entry["filled"]:
                 np.testing.assert_array_equal(b_bits, a_bits, err_msg=f"{name} {result} {v}")
             same = (a_bits == b_bits) | (np.isnan(a) & np.isnan(b))
@@ -269,8 +266,8 @@ def compare(entry, data, answers, inline, native, mode, magnitudes=None, v=0):
             scale = np.ones(n) if result in entry.get("fast_unit", ()) else largest_operand
             size = np.where(failed, 0.0, scale).reshape((n,) + (1,) * (a.ndim - 1)) * np.ones(a.shape)
         assert size.shape == a.shape
-        # Claimed wherever every term is a finite number of the type; the results of a
-        # failure with finite operands are among them, with terms that are all zero.
+        # Check finite magnitudes below one quarter of the type maximum, subject to the
+        # exclusions below.
         claimed = np.isfinite(size) & (size < top / 4)
         claimed[dropped] = False
         assert claimed[:REGULAR].all()
@@ -317,7 +314,7 @@ def compare(entry, data, answers, inline, native, mode, magnitudes=None, v=0):
 def invariant_errors(entry, data, results, fp):
     """``[(what, error, bound, valid)]`` of one form of a row with ``fast_invariant``: per
     point the largest error of what defines the result, the error it may have, and whether the
-    point is claimed (finite operands and results, a zero status). All in f64."""
+    point passes the status, finiteness and magnitude checks. All in f64."""
     kind, bounds = entry["fast_invariant"]
     eps = float(np.finfo(fp).eps)
     limit = bounds["f32" if fp == np.float32 else "f64"] * eps
@@ -363,8 +360,8 @@ def invariant_errors(entry, data, results, fp):
 
 def check_invariants(entry, data, results, form):
     """The results that two roundings of one formula need not share (eigenvectors, singular
-    vectors, the exponential of a matrix), held to what defines them: at every point with
-    finite operands and a zero status, within the bound of the row."""
+    vectors, the exponential of a matrix). Each form must satisfy the row's bound at points
+    accepted by invariant_errors."""
     fp = next(value.dtype.type for key, value in data.items() if key not in integer(entry))
     checks = invariant_errors(entry, data, results, fp)
     assert checks[0][3][:REGULAR].all(), (entry["name"], form)

@@ -200,14 +200,13 @@ def local_trust_minimize(x0, params, evaluate_fn, decrease_fn, *, tol, max_iter,
     ``STATUS_OUTSIDE_BOUNDS`` (18) a runtime ``active_n``, radius, tolerance
     or scale outside its range; ``STATUS_SINGULAR`` (19) the Hessian is not
     positive definite and its least curvature is not below
-    ``-curvature_tol``, so no descent direction is known. ``x`` is the last
+    ``-curvature_tol``, so no negative-curvature step qualifies. ``x`` is the last
     accepted iterate with every status and ``iters`` the number of
     ``evaluate_fn`` calls. The factor of the final Hessian is not returned:
     a caller that keeps one factors the Hessian it stores.
 
-    Native bodies do the factorization, the solve and the curvature
-    direction, so the operation runs on x64, arm64 and CUDA and cannot be
-    differentiated.
+    Native bodies perform the Cholesky factorization and solve. Inline Jacobi sweeps compute the
+    curvature direction. The operation runs on x64, arm64 and CUDA and cannot be differentiated.
     """
     _native.check_native_context(f"ti.nw.solvers.{_NAME}")
     if not callable(evaluate_fn) or not callable(decrease_fn):

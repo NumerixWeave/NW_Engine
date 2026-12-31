@@ -82,7 +82,7 @@ def build_patches(conn, patch_elements, nodes=None):
 
     Patch ``p`` holds elements ``p*patch_elements`` up to the next patch, so the elements
     should already be in an order that keeps neighbours together. ``nodes`` is the number
-    of nodes of the mesh when some are used by no element (default: the largest one used).
+    of nodes of the mesh when some are used by no element (default: one plus the largest node index used).
     Every node is owned by the lowest patch that uses it. The local nodes of a patch are its owned nodes, then the
     nodes it uses and another patch owns (its ribbon).
 

@@ -91,7 +91,7 @@ for _row, _entry in GENERATED.items():
     _in = [_count(signature) for _, signature, _ in _entry["inputs"]]
     _out = [_count(signature) for _, signature in _entry["outputs"] if signature != "i"]
     VALUES[_row] = (sum(_in), sum(_out), max(_in + _out))
-# A compile-time gain is claimed only below this ratio, whatever the margin.
+# A compile-time gain requires an upper ratio bound below 1 − COMPILE_GAIN.
 COMPILE_GAIN = 0.10
 
 # Two-sided 95% quantiles of Student's t for 1 to 30 degrees of freedom.
@@ -107,8 +107,9 @@ def paired_ratio(numerator, denominator, margin, gain=None):
     """Geometric mean of the per-round ratios, its 95% interval and the verdict.
 
     ``numerator[r]`` and ``denominator[r]`` are the two measurements of round
-    ``r``. The interval is Student's on the logarithms of the ratios, for a
-    number of rounds fixed before the run. Verdict: ``"slower"`` when the
+    ``r``. The interval uses Student's t on log ratios through 30 degrees of freedom and a
+    normal approximation above that. Fix the number of rounds before the run. Verdict:
+    ``"slower"`` when the
     whole interval is above ``1 + margin``, ``"faster"`` when it is below
     ``1 - margin``, ``"neutral"`` when it lies inside the two, ``"undecided"``
     otherwise. Fewer than three rounds are ``"undecided"``. So is any sample
@@ -651,8 +652,8 @@ def _expected(row, data, reuse, np, path="op"):
 
     ``copy`` stores its inputs; every other path stores the result of the row.
     At a singular point of the inverse rows the inverse and determinant are 0 here.
-    Evaluation ``r`` scales one input by ``c_r``, and every output is a power of
-    ``c_r`` times its value at ``c = 1``, so the inverses are taken once.
+    Evaluation ``r`` scales one input by ``c_r``. We scale each term by its own power of ``c_r``
+    so we compute the inverses once.
     """
     wide = {key: value.astype(np.float64) for key, value in data.items()}
     factors = [_scale(r, reuse) for r in range(reuse)]
@@ -698,8 +699,8 @@ def _require(condition, *what):
 def _validate_generated(row, path, data, got, twin, rounded, start, np):
     """A chunk of a generated row. Every input is regular, so every status is zero.
 
-    ``copy`` holds the sum of all its input entries in every entry of every
-    result. The inline form (``op``) must be finite; its values are the
+    ``copy`` fills floating results with the input sum and sets statuses to zero. The inline
+    form (``op``) must be finite. Its values are the
     business of the unit tests. A native path must return what the inline
     twin returned in the same process: the same statuses and the same bits,
     or, where ``rounded``, values within the bound of the table. There a
@@ -811,8 +812,8 @@ def _validate(row, path, data, got, reuse, fast_math, np, twin=None, packed=Fals
     ``twin`` holds the outputs of the inline form, for a native path of a
     generated row (see ``_validate_generated``); ``packed`` is ``_packs_f32``.
 
-    Checked CHUNK points at a time against a float64 evaluation of the stored
-    inputs. ``copy`` must hold its inputs. The statuses and failure fills of
+    Generated rows use inline comparisons. Other rows use float64 references in chunks of CHUNK
+    points or ELEMENT_CHUNK elements. The statuses and failure fills of
     the inverse rows are checked exactly; the bits of the NaN fill only for one
     evaluation without fast math, since the payload of a sum of NaNs is not fixed.
     """
@@ -831,8 +832,8 @@ def _build_generated(entry, path, n, sites, fp, ti, fields):
     """The timed kernel of a row of the table; fills ``fields`` with its operands and results.
 
     The operation is the function the table names, called with the first
-    value of each compile-time keyword. ``copy`` reads every operand entry
-    and stores their sum in every entry of every result.
+    value of each compile-time keyword. ``copy`` fills floating results with the sum of floating
+    operands and sets statuses to zero.
     """
     import importlib  # pylint: disable=import-outside-toplevel
 
@@ -1106,7 +1107,7 @@ def worker(args):
 
 
 def _worker_env(scratch):
-    """Environment of one worker: no Taichi offline cache and an empty CUDA driver cache."""
+    """Environment of one worker: no Taichi offline cache and no CUDA driver cache."""
     env = dict(os.environ)
     for name in ("TI_OFFLINE_CACHE_FILE_PATH", "TI_ARCH", "TI_NW_CUDA_TARGET", "TI_NW_CUDA_LOOP_UNROLL", "TI_NW_CUDA_SLP"):
         env.pop(name, None)

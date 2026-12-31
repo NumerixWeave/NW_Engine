@@ -179,8 +179,7 @@ def test_no_status_code_defined_outside_the_shared_list():
 
 
 def test_module_local_codes_only_released():
-    # 1 and 3 keep the names they had in 0.1.0 and no module adds another
-    # name for them; negative codes other than -1 are not yet defined.
+    # Codes 1 and 3 have module-specific names. The only defined negative code is -1.
     problems = []
     for module in _submodules():
         local = _status.LEGACY_CODES.get(module.__name__.rsplit(".", 1)[-1], {})

@@ -70,7 +70,7 @@ def inverse3_det(A, *, require_positive=False, on_failure="zero", native=False):
     (default) or "nan", the canonical quiet NaN of the dtype in every entry.
     The status and determinant do not depend on on_failure.
 
-    Like the original determinant expansion, triple products can overflow
+    Triple products can overflow
     even for a well-conditioned scaled identity. Overflow gives STATUS_NONFINITE
     above entry magnitudes of about 7e12 (f32) or 5.6e102 (f64). Underflow to
     zero gives STATUS_SINGULAR below about 2.3e-13 (f32) or 2.8e-103 (f64)

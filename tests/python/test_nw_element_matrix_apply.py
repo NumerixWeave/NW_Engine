@@ -63,7 +63,7 @@ def test_many_elements_on_few_nodes(dtype, n, m):
     fp = np.float64 if dtype == ti.f64 else np.float32
     elements, nodes, size = 2048, 31, n*m
     rng = np.random.default_rng(31*n + m)
-    # With replacement: most elements name some node more than once.
+    # With replacement: some elements name some node more than once.
     ids = rng.integers(0, nodes, (elements, n)).astype(np.int32)
     assert (np.sort(ids, axis=1)[:, 1:] == np.sort(ids, axis=1)[:, :-1]).any(axis=1).mean() > 0.1
     # Multiples of 1/8 and 1/4: every product is a multiple of 1/32, and every sum in any

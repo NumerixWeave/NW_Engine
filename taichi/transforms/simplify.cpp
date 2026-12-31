@@ -71,6 +71,17 @@ class BasicBlockSimplify : public IRVisitor {
     return ir_modified;
   }
 
+  // A variable that several tasks use is global, and an external function can
+  // write it.
+  static bool may_store_to(ExternalFuncCallStmt *call, Stmt *ptr) {
+    for (auto *dest : call->get_store_destination()) {
+      if (irpass::analysis::maybe_same_address(dest, ptr)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void visit(GlobalLoadStmt *stmt) override {
     if (is_done(stmt))
       return;
@@ -96,6 +107,7 @@ class BasicBlockSimplify : public IRVisitor {
                 if (between->is<GlobalStoreStmt>() ||
                     between->is<AtomicOpStmt>() ||
                     between->is<FuncCallStmt>() ||
+                    between->is<ExternalFuncCallStmt>() ||
                     irpass::analysis::may_deactivate(between, stmt->src)) {
                   has_store = true;
                 }
@@ -112,6 +124,8 @@ class BasicBlockSimplify : public IRVisitor {
                                atomic->dest, stmt->src);
                          else if (auto func_call = s->cast<FuncCallStmt>())
                            return true;
+                         else if (auto call = s->cast<ExternalFuncCallStmt>())
+                           return may_store_to(call, stmt->src);
                          else
                            return irpass::analysis::may_deactivate(s,
                                                                    stmt->src);

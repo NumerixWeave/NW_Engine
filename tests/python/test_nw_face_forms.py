@@ -5,9 +5,9 @@
 Without fast math both return the same status and the same bits, also for
 degenerate and non-finite operands; a computed NaN matches any NaN. With fast
 math, and in f32 on CUDA where the compiler may pack pairs of operations
-differently in the two forms (``nw_native_compare``), both return the same
-status and a zero frame on failure, and the values agree to rounding of their
-terms.
+differently in the two forms (``nw_native_compare``), values agree to rounding of their terms.
+Statuses agree except where rounding decides whether tangents are parallel. Each failed frame is
+zero.
 """
 
 import numpy as np
@@ -168,7 +168,8 @@ def _check_agreement(dtype, n):
     for frame, status in zip(results["frame"], results["frame status"]):
         assert not frame[status != STATUS_OK].any()
     # Values: within units of rounding of the sum of the magnitudes of the terms of each entry,
-    # where that sum is a finite number of the type and it was evaluated for the status returned.
+    # at unambiguous points with matching reference status and finite sums below a quarter of
+    # the type maximum.
     operations = {
         "surface_frame": ({"X": "bottom", "dN": "dN"}, ("frame", "area"), "frame status"),
         "face_local_jump": ({"bottom": "bottom", "top": "top", "N": "N", "R": "M"}, ("jump", "direction"),

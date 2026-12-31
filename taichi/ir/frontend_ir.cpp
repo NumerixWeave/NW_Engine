@@ -1575,16 +1575,73 @@ void ASTBuilder::begin_frontend_if_false() {
   this->create_scope(if_stmt->false_statements);
 }
 
-void ASTBuilder::insert_external_func_call(std::size_t func_addr,
-                                           std::string source,
-                                           std::string filename,
-                                           std::string funcname,
-                                           const ExprGroup &args,
-                                           const ExprGroup &outputs,
-                                           const DebugInfo &dbg_info) {
+// Checks a call of |funcname| against what |bitcode| shows of the function.
+// The parameters are addresses, and only those of local variables exist.
+static void check_bitcode_call(const ExternalBitcode &bitcode,
+                               const std::string &funcname,
+                               const std::vector<Expr> &args,
+                               Arch arch,
+                               const DebugInfo &dbg_info) {
+  if (const auto error = bitcode.target_error(arch); !error.empty()) {
+    ErrorEmitter(
+        TaichiSyntaxError(), &dbg_info,
+        fmt::format("Cannot call {} of {}: {}", funcname, bitcode.name, error));
+  }
+  std::vector<ExternalArgument> arguments;
+  for (const auto &arg : args) {
+    ExternalArgument argument;
+    // Other expressions are refused below.
+    if (arg.is<IdExpression>()) {
+      auto given = arg.get_rvalue_type();
+      if (given->is<TensorType>()) {
+        given = given.get_element_type();
+      }
+      if (is_real(given) || is_integral(given)) {
+        argument.element =
+            ExternalElement{is_real(given), data_type_bits(given)};
+        argument.type = data_type_name(given);
+      }
+    }
+    arguments.push_back(std::move(argument));
+  }
+  if (auto error = bitcode.call_error(bitcode.name, funcname, arguments)) {
+    if (error->is_type_error) {
+      ErrorEmitter(TaichiTypeError(), &dbg_info, std::move(error->message));
+    } else {
+      ErrorEmitter(TaichiSyntaxError(), &dbg_info, std::move(error->message));
+    }
+  }
+  for (std::size_t i = 0; i < args.size(); i++) {
+    if (!args[i].is<IdExpression>()) {
+      ErrorEmitter(
+          TaichiSyntaxError(), &dbg_info,
+          fmt::format("Argument {} of {} of {} is not a local variable. "
+                      "Functions in bitcode receive the addresses of local "
+                      "variables: assign the value to one and pass that",
+                      i + 1, funcname, bitcode.name));
+    }
+  }
+}
+
+void ASTBuilder::insert_external_func_call(
+    std::size_t func_addr,
+    std::string source,
+    std::shared_ptr<const ExternalBitcode> bitcode,
+    std::string funcname,
+    const ExprGroup &args,
+    const ExprGroup &outputs,
+    const DebugInfo &dbg_info) {
+  TI_ASSERT_INFO((int)(func_addr != 0) + (int)(!source.empty()) +
+                         (int)(bitcode != nullptr) ==
+                     1,
+                 "An external call needs one of a function address, an "
+                 "assembly source and bitcode.");
+  if (bitcode) {
+    check_bitcode_call(*bitcode, funcname, args.exprs, arch_, dbg_info);
+  }
   auto stmt = Stmt::make<FrontendExternalFuncStmt>(
-      (void *)func_addr, source, filename, funcname, args.exprs, outputs.exprs,
-      dbg_info);
+      (void *)func_addr, source, std::move(bitcode), funcname, args.exprs,
+      outputs.exprs, dbg_info);
   this->insert(std::move(stmt));
 }
 

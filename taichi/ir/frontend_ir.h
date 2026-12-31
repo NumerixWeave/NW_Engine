@@ -2,9 +2,11 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "taichi/ir/external_bitcode.h"
 #include "taichi/ir/snode_types.h"
 #include "taichi/ir/stmt_op_types.h"
 #include "taichi/ir/ir.h"
@@ -41,14 +43,14 @@ class FrontendExternalFuncStmt : public Stmt {
  public:
   void *so_func;
   std::string asm_source;
-  std::string bc_filename;
+  std::shared_ptr<const ExternalBitcode> bitcode;
   std::string bc_funcname;
   std::vector<Expr> args;
   std::vector<Expr> outputs;
 
   FrontendExternalFuncStmt(void *so_func,
                            const std::string &asm_source,
-                           const std::string &bc_filename,
+                           std::shared_ptr<const ExternalBitcode> bitcode,
                            const std::string &bc_funcname,
                            const std::vector<Expr> &args,
                            const std::vector<Expr> &outputs,
@@ -56,7 +58,7 @@ class FrontendExternalFuncStmt : public Stmt {
       : Stmt(dbg_info),
         so_func(so_func),
         asm_source(asm_source),
-        bc_filename(bc_filename),
+        bitcode(std::move(bitcode)),
         bc_funcname(bc_funcname),
         args(args),
         outputs(outputs) {
@@ -1105,9 +1107,13 @@ class ASTBuilder {
                          const DebugInfo &dbg_info = DebugInfo());
   void begin_frontend_if_true();
   void begin_frontend_if_false();
+  // Inserts a call of the function at |func_addr|, of the assembly |source| or
+  // of |funcname| in |bitcode|. The other two are 0, empty or null. A call of
+  // bitcode that does not fit the function is a TaichiSyntaxError or
+  // TaichiTypeError.
   void insert_external_func_call(std::size_t func_addr,
                                  std::string source,
-                                 std::string filename,
+                                 std::shared_ptr<const ExternalBitcode> bitcode,
                                  std::string funcname,
                                  const ExprGroup &args,
                                  const ExprGroup &outputs,

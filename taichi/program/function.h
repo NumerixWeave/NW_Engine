@@ -4,6 +4,8 @@
 
 #include <exception>
 #include <memory>
+#include <optional>
+#include <string>
 #include <unordered_set>
 #include <vector>
 #include "taichi/ir/ir.h"
@@ -36,6 +38,19 @@ class FieldPlaces {
   std::vector<std::unique_ptr<Stmt>> stmts_;
 };
 
+class Function;
+
+// The part of a cache key that comes from one real function: its parameters,
+// return types and AST.
+struct FunctionAstData {
+  std::string data;
+  // The real functions called in the body. |data| refers to them by their
+  // position in this list.
+  std::vector<Function *> callees;
+  // Whether the body itself calls a function of a shared library.
+  bool calls_shared_object{false};
+};
+
 class Function : public Callable {
  public:
   enum class IRStage : int {
@@ -59,7 +74,9 @@ class Function : public Callable {
 
   [[nodiscard]] std::string get_name() const override;
 
-  const std::optional<std::string> &try_get_ast_serialization_data() const {
+  // Empty while the body is being built, if that failed, and if the body was
+  // not built from an AST.
+  const std::optional<FunctionAstData> &try_get_ast_serialization_data() const {
     return ast_serialization_data_;
   }
 
@@ -93,7 +110,7 @@ class Function : public Callable {
  private:
   IRStage ir_stage_{IRStage::None};
   std::exception_ptr compile_error_;
-  std::optional<std::string> ast_serialization_data_;  // For generating AST-Key
+  std::optional<FunctionAstData> ast_serialization_data_;
 };
 
 }  // namespace taichi::lang

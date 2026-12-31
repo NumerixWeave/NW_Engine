@@ -234,4 +234,48 @@ TEST(Scalarize, ScalarizeLocalLoad) {
   EXPECT_EQ(block->statements[7]->is<LocalLoadStmt>(), true);
 }
 
+// The function gets one address for the whole matrix.
+TEST(Scalarize, KeepsAVariableOfAnExternalCallWhole) {
+  auto &type_factory = TypeFactory::get_instance();
+  Type *tensor_type = type_factory.get_tensor_type(
+      {2, 2}, type_factory.get_primitive_type(PrimitiveTypeID::i32));
+  Block block;
+  auto *passed = block.push_back<AllocaStmt>(tensor_type);
+  auto *other = block.push_back<AllocaStmt>(tensor_type);
+  auto *index = block.push_back<ConstStmt>(TypedConstant(1));
+  std::vector<Stmt *> elements;
+  for (auto *variable : {passed, other}) {
+    auto *element = block.push_back<MatrixPtrStmt>(variable, index);
+    block.push_back<LocalStoreStmt>(element, index);
+    elements.push_back(element);
+  }
+  auto *call = block.push_back<ExternalFuncCallStmt>(
+      ExternalFuncCallStmt::BITCODE, nullptr, "", nullptr, "",
+      std::vector<Stmt *>{passed}, std::vector<Stmt *>{});
+  for (auto *element : elements) {
+    block.push_back<LocalLoadStmt>(element);
+  }
+
+  irpass::scalarize(&block);
+
+  EXPECT_EQ(call->as<ExternalFuncCallStmt>()->arg_stmts[0], passed);
+  int matrices = 0, accesses = 0;
+  for (auto &stmt : block.statements) {
+    if (stmt->is<AllocaStmt>()) {
+      matrices += stmt->ret_type.ptr_removed()->is<TensorType>();
+    }
+    Stmt *address = nullptr;
+    if (auto *store = stmt->cast<LocalStoreStmt>()) {
+      address = store->dest;
+    } else if (auto *load = stmt->cast<LocalLoadStmt>()) {
+      address = load->src;
+    }
+    if (address && address->is<MatrixPtrStmt>()) {
+      accesses += address->as<MatrixPtrStmt>()->origin == passed;
+    }
+  }
+  EXPECT_EQ(matrices, 1);
+  EXPECT_EQ(accesses, 2);
+}
+
 }  // namespace taichi::lang

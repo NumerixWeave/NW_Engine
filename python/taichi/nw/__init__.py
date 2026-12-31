@@ -23,6 +23,8 @@
   connectivity).
 * :mod:`taichi.nw.grid`: stencils and spectral-space operators on regular
   grids.
+* :mod:`taichi.nw.external`: operations with bitcode bodies that a folder
+  brings, called inside kernels (experimental).
 
 Upstream ``ti.math`` and ``ti.linalg`` are unchanged. Code that may run on
 upstream Taichi detects this module and its operations through
@@ -72,6 +74,7 @@ from taichi.nw import (
     _compensated,
     _native,
     elements,
+    external,
     grid,
     kinematics,
     linalg,
@@ -256,7 +259,10 @@ from taichi.nw import (
 # Version 86 adds the host_threads= keyword of sparse.DirectSolver, described
 # by the keys "host_threads_archs" and "host_threads_requires" of
 # sparse.direct_solver; sparse.direct_solver_distributed has neither.
-CAPABILITIES_VERSION = 86
+# Version 87 adds the namespace external with external.load_pack; its key
+# "schemas" lists the schemas of the manifest that it reads, and "dtypes" the
+# types of the inputs and outputs of a pack.
+CAPABILITIES_VERSION = 87
 
 _FLOAT_DTYPES = ("f32", "f64")
 # Layouts a linalg operation accepts. Which of them reach the kernels as
@@ -795,6 +801,16 @@ _PROVISIONAL_SPARSE["sparse.direct_solver_distributed"] = {
 }
 
 
+_PROVISIONAL_EXTERNAL = {
+    "external.load_pack": {
+        "kind": "runtime",
+        "dtypes": tuple(external._TYPES),
+        "archs": _native.NATIVE_ARCHS,
+        "schemas": (external._SCHEMA,),
+        "derivative": False,
+    }
+}
+
 # Provisional blocks and the namespace whose keys each one holds.
 _PROVISIONAL_BLOCKS = (
     ("runtime", _PROVISIONAL_RUNTIME),
@@ -805,6 +821,7 @@ _PROVISIONAL_BLOCKS = (
     ("grid", _PROVISIONAL_GRID),
     ("linalg", _PROVISIONAL_LINALG),
     ("sparse", _PROVISIONAL_SPARSE),
+    ("external", _PROVISIONAL_EXTERNAL),
 )
 
 # The description: every entry of the blocks above with its "tier" added as
@@ -1070,6 +1087,7 @@ __all__ = [
     "cuda_stream",
     "device_buffer",
     "elements",
+    "external",
     "grid",
     "kinematics",
     "linalg",

@@ -40,6 +40,14 @@ static std::vector<std::uint8_t> get_offline_cache_key_of_rets(
   return serializer.data;
 }
 
+std::vector<std::uint8_t> get_offline_cache_key_of_signature(
+    const CallableBase &callable) {
+  auto key = get_offline_cache_key_of_parameter_list(callable.parameter_list);
+  const auto rets = get_offline_cache_key_of_rets(callable.rets);
+  key.insert(key.end(), rets.begin(), rets.end());
+  return key;
+}
+
 static std::vector<std::uint8_t> get_offline_cache_key_of_compile_config(
     const CompileConfig &config) {
   BinaryOutputSerializer serializer;
@@ -211,8 +219,9 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
     kernel_rets_string = get_offline_cache_key_of_rets(kernel->rets);
     TI_PROFILER("offline_cache_key_serialize_ast");
     std::ostringstream oss;
-    kernel->cuda_ptx_safe =
-        gen_offline_cache_key(kernel->ir.get(), &oss, config);
+    const auto traits = gen_offline_cache_key(kernel->ir.get(), &oss, config);
+    kernel->cuda_ptx_safe = traits.cuda_ptx_safe;
+    kernel->calls_shared_object = traits.calls_shared_object;
     if (config.arch == Arch::cuda && kernel->cuda_ptx_safe) {
       for (const auto &param : kernel->parameter_list)
         if (contains_quant_type(param.get_dtype()))

@@ -18,8 +18,8 @@ multiply-add forms.
 ``_lu._factor_solve`` (the combined body that ``local_newton`` uses for 4 and
 5 unknowns) is ``lu_factor`` followed by ``lu_solve`` in one body: its status
 and solution must equal theirs bit for bit, under strict and under fast math,
-on every family here and on the three inputs that separated an earlier
-reciprocal form from them.
+on every family here. Three separate tests use inputs that are sensitive to
+reciprocal rounding.
 """
 
 import os
@@ -520,9 +520,7 @@ def test_combined_keeps_a_finite_solution_at_pivot_minus_0_999():
 
 @test_utils.test(arch=NATIVE_ARCHS, fast_math=False)
 def test_combined_keeps_the_pivot_order_of_lu_factor():
-    """With one multiply-add per update, multipliers formed with a rounded
-    reciprocal resolved a later near-tie between pivot candidates to another
-    row than division did, for this matrix."""
+    """A rounded reciprocal can change which row wins a near tie between pivots."""
     A = np.array([[[-5.0, -5.0, 0.0, -2.0], [4.0, -2.0, 3.0, -1.0], [3.0, 4.0, -5.0, -4.0], [1.0, 0.0, 5.0, 4.0]]])
     b = np.array([[1.0, -2.0, 3.0, 0.5]])
     B = np.arange(4 * RHS_COLUMNS, dtype=np.float64).reshape(1, 4, RHS_COLUMNS)
@@ -539,9 +537,8 @@ def test_combined_keeps_the_pivot_order_of_lu_factor():
 def test_newton_four_unknowns_converges_in_one_exact_step(return_factor):
     """R(x) = (x0 + x1, (x0 + 1) + 0.002 (x1 - 1), x2, x3) from 0: pivots 1,
     0.998, 1, 1 and unit scales. Division gives the step (-1, 1, 0, 0)
-    exactly, whose residual is zero, so one iteration returns STATUS_OK
-    (reciprocal products missed it by one unit in the last place and gave
-    STATUS_ITERATION_LIMIT)."""
+    exactly, whose residual is zero, so one iteration returns STATUS_OK.
+    Reciprocal multiplication can miss the step by one ulp."""
 
     @ti.func
     def residual(x, params: ti.template()):

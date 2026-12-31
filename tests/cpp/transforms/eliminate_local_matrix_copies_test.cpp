@@ -2,6 +2,7 @@
 // Version 2.0; see LICENSE.
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -69,6 +70,24 @@ class LocalMatrixCopies : public ::testing::Test {
 
   void write_component(Block *block, Stmt *var) {
     auto *ptr = component(block, var);
+    auto *x = block->push_back<ConstStmt>(TypedConstant(2.0f));
+    block->push_back<LocalStoreStmt>(ptr, x);
+  }
+
+  // The address of the element at an index known at run time only.
+  MatrixPtrStmt *runtime_component(Block *block, Stmt *var) {
+    auto *index = load(block, block->push_back<AllocaStmt>(PrimitiveType::i32));
+    return block->push_back<MatrixPtrStmt>(var, index)->as<MatrixPtrStmt>();
+  }
+
+  MatrixPtrStmt *read_at_runtime_index(Block *block, Stmt *var) {
+    auto *ptr = runtime_component(block, var);
+    load(block, ptr);
+    return ptr;
+  }
+
+  void write_at_runtime_index(Block *block, Stmt *var) {
+    auto *ptr = runtime_component(block, var);
     auto *x = block->push_back<ConstStmt>(TypedConstant(2.0f));
     block->push_back<LocalStoreStmt>(ptr, x);
   }
@@ -209,7 +228,7 @@ void native_output(Block *block, Stmt *var) {
 
 void external_call(Block *block, Stmt *var) {
   block->push_back<ExternalFuncCallStmt>(
-      ExternalFuncCallStmt::BITCODE, nullptr, "", "", "",
+      ExternalFuncCallStmt::BITCODE, nullptr, "", nullptr, "",
       std::vector<Stmt *>{var}, std::vector<Stmt *>{});
 }
 
@@ -273,8 +292,11 @@ TEST_P(LocalMatrixCopiesWrite, OfTheOriginalOutsideTheReadsIsNoObstacle) {
   auto *ptr = read(&root, b);
   GetParam()(&root, a);
   run();
-  EXPECT_TRUE(b->erased);
-  EXPECT_EQ(ptr->origin, a);
+  // A native operation keeps a whole, while b, read by a constant index, can
+  // be split into scalars.
+  const bool kept = GetParam() == native_output;
+  EXPECT_EQ(b->erased, !kept);
+  EXPECT_EQ(ptr->origin, kept ? b : a);
 }
 
 INSTANTIATE_TEST_SUITE_P(Kinds,
@@ -489,6 +511,189 @@ TEST_F(LocalMatrixCopies, OtherVariablesStay) {
   const auto size = root.size();
   run();
   EXPECT_EQ(root.size(), size);
+}
+
+// Scalarization splits a local matrix into scalars only if every index is a
+// constant. A copy stays where only one of the two variables would be split
+// and that one is read by constant indices.
+
+TEST_F(LocalMatrixCopies, ReadByConstantIndexOfAnOriginalIndexedAtRunTime) {
+  for (bool written : {false, true}) {
+    auto *a = variable(&root);
+    if (written) {
+      // As a matrix filled in a loop that is not static.
+      write_at_runtime_index(&root, a);
+    } else {
+      assign(&root, a);
+      read_at_runtime_index(&root, a);
+    }
+    auto *b = variable(&root);
+    copy(&root, a, b);
+    auto *ptr = read(&root, b);
+    run();
+    EXPECT_FALSE(b->erased) << written;
+    EXPECT_EQ(ptr->origin, b) << written;
+  }
+}
+
+TEST_F(LocalMatrixCopies, ReadAtRunTimeIndexOfAnOriginalReadByConstantIndex) {
+  auto *a = variable(&root);
+  assign(&root, a);
+  read(&root, a);
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *ptr = read_at_runtime_index(&root, b);
+  run();
+  EXPECT_FALSE(b->erased);
+  EXPECT_EQ(ptr->origin, b);
+}
+
+TEST_F(LocalMatrixCopies, WholeReadCountsAsReadByConstantIndices) {
+  auto *a = variable(&root);
+  write_at_runtime_index(&root, a);
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *value = load(&root, b);
+  auto *sum = root.push_back<BinaryOpStmt>(BinaryOpType::add, value, value);
+  sum->ret_type = value->ret_type;
+  run();
+  EXPECT_FALSE(b->erased);
+  EXPECT_EQ(value->as<LocalLoadStmt>()->src, b);
+}
+
+TEST_F(LocalMatrixCopies, IndexedAtRunTimeOnBothSides) {
+  auto *a = variable(&root);
+  write_at_runtime_index(&root, a);
+  read(&root, a);
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *ptr = read_at_runtime_index(&root, b);
+  run();
+  EXPECT_TRUE(b->erased);
+  EXPECT_EQ(ptr->origin, a);
+}
+
+TEST_F(LocalMatrixCopies, NoReadByConstantIndexOnTheSideThatWouldBeSplit) {
+  // a is only stored and copied.
+  auto *a = variable(&root);
+  assign(&root, a);
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *in_b = read_at_runtime_index(&root, b);
+  // c is only read at run-time indices; the store into d is a copy, not a
+  // read.
+  auto *c = variable(&root);
+  write_at_runtime_index(&root, c);
+  auto *d = variable(&root);
+  copy(&root, c, d);
+  auto *e = variable(&root);
+  copy(&root, d, e);
+  auto *in_e = read_at_runtime_index(&root, e);
+  run();
+  EXPECT_TRUE(b->erased);
+  EXPECT_EQ(in_b->origin, a);
+  EXPECT_TRUE(d->erased && e->erased);
+  EXPECT_EQ(in_e->origin, c);
+}
+
+TEST_F(LocalMatrixCopies, ReplacedCopyPassesOnItsIndices) {
+  auto *a = variable(&root);
+  assign(&root, a);
+  read(&root, a);
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *c = variable(&root);
+  copy(&root, b, c);
+  // c goes to b, which is then indexed at run time while a is read by a
+  // constant index.
+  auto *ptr = read_at_runtime_index(&root, c);
+  run();
+  EXPECT_TRUE(c->erased);
+  EXPECT_FALSE(b->erased);
+  EXPECT_EQ(ptr->origin, b);
+}
+
+TEST_F(LocalMatrixCopies, ReplacedCopyPassesOnItsConstantReads) {
+  auto *a = variable(&root);
+  write_at_runtime_index(&root, a);
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *c = variable(&root);
+  copy(&root, b, c);
+  // The only read by a constant index. It goes to b, which then stays.
+  auto *ptr = read(&root, c);
+  run();
+  EXPECT_TRUE(c->erased);
+  EXPECT_FALSE(b->erased);
+  EXPECT_EQ(ptr->origin, b);
+}
+
+void add_to_whole(Block *block, Stmt *var) {
+  auto *x = block->push_back<ConstStmt>(TypedConstant(3.0f));
+  auto *value = block->push_back<MatrixInitStmt>(std::vector<Stmt *>{x, x, x});
+  value->ret_type = var->ret_type.ptr_removed();
+  block->push_back<AtomicOpStmt>(AtomicOpType::add, var, value);
+}
+
+void add_to_swizzle(Block *block, Stmt *var) {
+  std::vector<Stmt *> ptrs{component_of(block, var), component_of(block, var)};
+  auto type = TypeFactory::create_tensor_type({2}, PrimitiveType::f32);
+  auto *swizzle = block->push_back<MatrixOfMatrixPtrStmt>(ptrs, type);
+  auto *x = block->push_back<ConstStmt>(TypedConstant(3.0f));
+  auto *value = block->push_back<MatrixInitStmt>(std::vector<Stmt *>{x, x});
+  value->ret_type = type;
+  block->push_back<AtomicOpStmt>(AtomicOpType::add, swizzle, value);
+}
+
+// An atomic operation reads the entries that it changes; a store does not.
+TEST_F(LocalMatrixCopies, AccumulatorCountsAsReadByConstantIndices) {
+  const std::vector<std::pair<Write, bool>> updates{
+      {add_to_component, true}, {add_to_whole, true}, {add_to_swizzle, true},
+      {store_component, false}, {store_whole, false}, {store_swizzle, false}};
+  for (std::size_t i = 0; i < updates.size(); i++) {
+    const auto [update, reads] = updates[i];
+    auto *a = variable(&root);
+    assign(&root, a);
+    update(loop(&root, /*serialized=*/true), a);
+    auto *b = variable(&root);
+    copy(&root, a, b);
+    auto *ptr = read_at_runtime_index(&root, b);
+    run();
+    EXPECT_EQ(b->erased, !reads) << i;
+    EXPECT_EQ(ptr->origin, reads ? b : a) << i;
+  }
+}
+
+TEST_F(LocalMatrixCopies, SwizzleReadCountsAsReadByConstantIndices) {
+  auto *a = variable(&root);
+  assign(&root, a);
+  std::vector<Stmt *> ptrs{component(&root, a, 0), component(&root, a, 1)};
+  auto type = TypeFactory::create_tensor_type({2}, PrimitiveType::f32);
+  auto *swizzle = root.push_back<MatrixOfMatrixPtrStmt>(ptrs, type);
+  auto *value = root.push_back<LocalLoadStmt>(swizzle);
+  value->ret_type = type;
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *ptr = read_at_runtime_index(&root, b);
+  run();
+  EXPECT_FALSE(b->erased);
+  EXPECT_EQ(ptr->origin, b);
+}
+
+TEST_F(LocalMatrixCopies, NativeOperandIsKeptWhole) {
+  auto *a = variable(&root);
+  native_output(&root, a);
+  auto *b = variable(&root);
+  copy(&root, a, b);
+  auto *in_b = read(&root, b);
+  auto *c = variable(&root);
+  copy(&root, a, c);
+  auto *in_c = read_at_runtime_index(&root, c);
+  run();
+  EXPECT_FALSE(b->erased);
+  EXPECT_EQ(in_b->origin, b);
+  EXPECT_TRUE(c->erased);
+  EXPECT_EQ(in_c->origin, a);
 }
 
 }  // namespace

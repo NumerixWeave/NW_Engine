@@ -668,8 +668,8 @@ def _ptxas_report(path, tmp_path):
 def test_cuda_inverse_ptx(dtype, policy, tmp_path, record_property):
     """Local memory, loops and double precision in the PTX of the native inverse.
 
-    Inlined (the default on CUDA) the body adds nothing to the kernel's local
-    memory: at most its 20 operand values stay there. As a call its body has
+    The inlined CUDA kernel has room for inputs, flags, outputs and alignment in at most 28
+    element slots of local memory. As a call its body has
     no frame of its own. It has no loop, and the f32 body no f64 instruction.
     The frame size, the declared registers and, where ptxas is installed, its
     register and spill report are recorded as test properties.

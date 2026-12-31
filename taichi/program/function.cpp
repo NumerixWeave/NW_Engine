@@ -35,6 +35,8 @@ Function::Function(Program *program, const FunctionKey &func_key)
 }
 
 void Function::set_function_body(const std::function<void()> &func) {
+  // Stays empty if |func| throws.
+  ast_serialization_data_.reset();
   context = std::make_unique<FrontendContext>(program->compile_config().arch,
                                               /*is_kernel_=*/false);
   ir = context->get_root();
@@ -48,14 +50,14 @@ void Function::set_function_body(const std::function<void()> &func) {
   finalize_params();
   finalize_rets();
 
-  if (program->compile_config().offline_cache) {  // For generating AST-Key
-    std::ostringstream oss;
-    gen_offline_cache_key(ir.get(), &oss, program->compile_config());
-    ast_serialization_data_ = oss.str();
-  }
+  // The in-memory cache uses the key too, so this does not depend on
+  // offline_cache.
+  ast_serialization_data_ =
+      serialize_function(*this, program->compile_config());
 }
 
 void Function::set_function_body(std::unique_ptr<IRNode> func_body) {
+  ast_serialization_data_.reset();
   ir = std::move(func_body);
 
   TI_ASSERT(ir->is<Block>());

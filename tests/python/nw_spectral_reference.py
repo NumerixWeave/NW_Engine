@@ -1,7 +1,7 @@
 """Exact references and error measures for the per-bin operations of ti.nw.grid.
 
-Complex numbers are pairs of Fractions. Sines and cosines are rational to
-about 60 digits; everything else is exact.
+Complex numbers are pairs of fractions. Sines and cosines are accurate to about 60 digits
+and pi to 86. Norms use a floating-point square root. All other reference arithmetic is exact.
 """
 
 from fractions import Fraction

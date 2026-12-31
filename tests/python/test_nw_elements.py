@@ -542,7 +542,7 @@ def test_force_accumulate_matches_dense_transpose(dtype, n):
     eps = _eps(dtype)
     res, res_lit, res_s = (f.to_numpy().astype(np.float64) for f in (out, out_lit, out_s))
     for k in range(K):
-        # f = f0 + dV B^T vec(P), with B the dense gradient operator (the adjoint of the gather).
+        # f = f0 + dV B^T vec(P), with B the dense gradient operator.
         B = _grad_operator(G_np[k], 3)
         for dv, r in ((dV_np[k], res[k]), (0.25, res_lit[k])):
             ref = f0[k].reshape(-1) + dv * (B.T @ P_np[k].reshape(-1))

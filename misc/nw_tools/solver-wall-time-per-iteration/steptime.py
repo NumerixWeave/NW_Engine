@@ -8,8 +8,8 @@ Per size, the device recurrence is timed in four ways (A: operator plus the
 returning step kernel; B: the same with a void step kernel and a field read;
 C and D: A and B with a synchronization between the operator and the step,
 reported as two parts), the host recurrence as E, and a whole solve as F
-(wall microseconds per iteration). Each tab-separated line has the median,
-10th and 90th percentile in microseconds over up to 2,000 iterations.
+(wall microseconds per iteration). A–E report the median and the 10th and 90th percentiles in
+microseconds. F reports the mean.
 """
 import sys
 from time import perf_counter_ns

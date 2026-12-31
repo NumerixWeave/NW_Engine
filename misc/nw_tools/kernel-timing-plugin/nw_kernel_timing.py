@@ -20,8 +20,7 @@ One tab-separated row per event, columns ``test phase kernel seconds run wall``.
 ``wall`` is the wall-clock time (seconds since the epoch, three decimals) at
 which the row was written, which for an event is its end; the event started
 ``seconds`` earlier. It lets a stack sampler's samples be matched to the
-compile they fell into. Files written before the column existed have five
-columns; readers must accept both:
+compile they fell into. Readers must accept rows with or without ``wall``.
 
 - ``init``: a ``ti.init`` that created a program. ``kernel`` holds the arch
   the program started on, ``seconds`` the time to create the program, and
@@ -29,16 +28,16 @@ columns; readers must accept both:
   from 1 in the process. Rows written before the first ``ti.init`` have run 0.
 - ``materialize``: ``Kernel.materialize``, the Python side of a kernel
   (Python AST to frontend IR). The first one after a ``ti.init`` also lays
-  out the fields. It runs on every kernel call and returns at once for a
-  kernel that is already materialised; only calls of at least 1 ms are written.
+  out the fields. Retained instances can skip this step. Only calls of at least 1 ms are
+  written.
 - ``compile``: ``Program.compile_kernel``, the IR passes and code generation,
   or a load from the offline cache. It runs on every kernel call and returns
   at once for a kernel compiled earlier in the program, so only calls of at
   least 1 ms are written; the shorter ones are summed per test. A call that
   raised is written as ``compile_failed``, whatever its duration.
 - ``first_launch``: the ``Program.launch_kernel`` that directly follows a
-  written compile of the same kernel. On CUDA it includes PTX generation, the
-  driver's module load and the first execution.
+  written compile of the same kernel. On CUDA this includes PTX generation,
+  the driver's module load and submission. Set NW_KERNEL_TIMING_SYNC=1 to wait for execution.
 - ``test_setup``, ``test_call``, ``test_teardown``: pytest's own duration of
   the phase; ``kernel`` holds the outcome.
 - ``launch_total``, ``compile_calls_under_1ms_total``: per test, the sum over
@@ -46,7 +45,7 @@ columns; readers must accept both:
   new program is created, so a test with several ``ti.init`` calls has one
   pair of sums per run.
 
-``kernel`` is ``<module>.<qualified name>`` of the Python function. Events
+``kernel`` is ``<module>.<qualified name>`` of the Python function, or ``?`` when unknown. Events
 outside a test (collection, session fixtures torn down late) carry the test
 id ``<outside-test>``.
 
@@ -67,9 +66,8 @@ import time
 
 ENV_OUT = "NW_KERNEL_TIMING_OUT"
 HEADER = "test\tphase\tkernel\tseconds\trun\twall\n"
-# Calls to compile_kernel and materialize shorter than this are cache hits of
-# the running program, one per kernel call; writing them would cost more than
-# they do. The phase name compile_calls_under_1ms_total states this value.
+# compile and materialize calls shorter than this get no row of their own. Short compiles are
+# summed per test. The phase name compile_calls_under_1ms_total states this value.
 MIN_SECONDS = 1e-3
 # NW_KERNEL_TIMING_SYNC=1: synchronize after every launch (serialises the GPU queue).
 _SYNC = os.environ.get("NW_KERNEL_TIMING_SYNC", "") == "1"

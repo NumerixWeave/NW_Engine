@@ -197,7 +197,12 @@ class LlvmModuleBitcodeLoader {
     return *this;
   }
 
+  // Reads the file at the bitcode path and parses it.
   std::unique_ptr<llvm::Module> load(llvm::LLVMContext *ctx) const;
+
+  // Parses |bitcode|. The bitcode path serves for messages only.
+  std::unique_ptr<llvm::Module> parse(const std::string &bitcode,
+                                      llvm::LLVMContext *ctx) const;
 
  private:
   std::string bitcode_path_;
@@ -208,5 +213,27 @@ class LlvmModuleBitcodeLoader {
 std::unique_ptr<llvm::Module> module_from_bitcode_file(
     const std::string &bitcode_path,
     llvm::LLVMContext *ctx);
+
+// The module in |bitcode|, treated like one from a file. |name| is used in
+// messages.
+std::unique_ptr<llvm::Module> module_from_bitcode(const std::string &bitcode,
+                                                  const std::string &name,
+                                                  llvm::LLVMContext *ctx);
+
+// Links |source| into the module of |linker|, whose context is |context|.
+// |flags| are those of llvm::Linker. Returns the errors, empty if there was
+// none. After an error the destination may be incomplete. Every link goes
+// through this function: LLVM ends the process at a linker error that no
+// handler takes.
+std::string link_into(llvm::LLVMContext &context,
+                      llvm::Linker &linker,
+                      std::unique_ptr<llvm::Module> source,
+                      unsigned flags);
+
+// Removes from the |module| of an external call what applies to a module as a
+// whole and would act on the kernel module: module flags except the version of
+// the debug information, the lists of symbols to keep, and named metadata
+// such as nvvm.annotations and llvm.ident.
+void strip_module_properties(llvm::Module *module);
 
 }  // namespace taichi::lang

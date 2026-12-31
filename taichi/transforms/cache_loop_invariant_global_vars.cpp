@@ -42,6 +42,10 @@ class CacheLoopInvariantGlobalVars : public LoopInvariantDetector {
   std::unordered_map<Block *, std::unordered_map<Stmt *, bool>> loop_accesses_;
   // The deactivations in a loop body, nested blocks included.
   std::unordered_map<Block *, std::vector<Stmt *>> loop_deactivations_;
+  // The variables given to external functions in a loop body, nested blocks
+  // included. A function can read and write them, and a call keeps using the
+  // global variable when loads and stores move to a local copy.
+  std::unordered_map<Block *, std::vector<Stmt *>> loop_external_operands_;
   std::map<std::pair<Stmt *, Block *>, bool> has_overlapping_access_;
 
   explicit CacheLoopInvariantGlobalVars(const CompileConfig &config)
@@ -231,6 +235,13 @@ class CacheLoopInvariantGlobalVars : public LoopInvariantDetector {
           for (auto *src : func_call->get_load_pointers()) {
             accesses[src] |= false;
           }
+        } else if (auto *call = stmt->cast<ExternalFuncCallStmt>()) {
+          auto &operands = loop_external_operands_[loop];
+          for (auto *operand : call->get_operands()) {
+            if (operand && operand->ret_type.is_pointer()) {
+              operands.push_back(operand);
+            }
+          }
         } else if (auto *op = stmt->cast<SNodeOpStmt>();
                    op && op->op_type == SNodeOpType::deactivate) {
           loop_deactivations_[loop].push_back(op);
@@ -284,6 +295,12 @@ class CacheLoopInvariantGlobalVars : public LoopInvariantDetector {
       auto &accesses = accesses_in(loop);
       for (auto *deactivation : loop_deactivations_[loop]) {
         if (irpass::analysis::may_deactivate(deactivation, ptr)) {
+          it->second = true;
+          return true;
+        }
+      }
+      for (auto *operand : loop_external_operands_[loop]) {
+        if (operand == ptr || may_overlap(ptr, operand)) {
           it->second = true;
           return true;
         }

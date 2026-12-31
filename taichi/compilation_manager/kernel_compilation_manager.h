@@ -106,6 +106,8 @@ class KernelCompilationManager final {
                                                Arch arch,
                                                bool ptx_eligible);
 
+  // Valid once the key of |kernel_def| was made, which sets
+  // Kernel::calls_shared_object.
   static CacheData::CacheMode get_cache_mode(
       const CompileConfig &compile_config,
       const Kernel &kernel_def);
