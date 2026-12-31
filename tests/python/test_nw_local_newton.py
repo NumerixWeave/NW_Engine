@@ -378,7 +378,7 @@ def test_scalar_form_square_root_and_factor(dtype):
     assert np.all(np.abs(out["x"] - root) <= bound), np.abs(out["x"] - root) / bound
     # The order-1 factor is that of J = 2 x_c at the iterate that met the test,
     # one polishing update before x: |x - x_c| <= about tol / (2 x), and
-    # d(1 / 2x) = dx / (2 x^2).
+    # d(1 / 2x) = -dx / (2 x^2).
     x = out["x"]
     limit = 4 * eps / (2.0 * x) + 2.0 * (tol / (2.0 * x)) / (2.0 * x * x)
     assert np.all(np.abs(out["inverse"] - 1.0 / (2.0 * x)) <= limit)
@@ -979,9 +979,8 @@ def test_small_orders_keep_the_singular_verdict(dtype, n):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_small_orders_nonfinite_and_tiny_jacobians(dtype):
     # A NaN or infinite Jacobian entry gives STATUS_NONFINITE on both paths. A
-    # row whose largest entry is subnormal has no finite reciprocal: that step
-    # is the native one, so both paths agree (to the last bits, which a
-    # multiply-add fused in one kernel and not the other may change).
+    # tiny row maximum here overflows on reciprocation, so both paths use the native step and
+    # agree up to rounding.
     inf, nan = float("inf"), float("nan")
     tiny = 1e-310 if dtype == ti.f64 else 1e-40
     M = np.array(

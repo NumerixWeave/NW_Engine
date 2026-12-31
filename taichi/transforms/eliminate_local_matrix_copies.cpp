@@ -97,6 +97,8 @@ class GatherLocalMatrixCopies : public BasicStmtVisitor {
       }
       const Variable &copy = variables_.at(it->copy);
       Variable &source = variables_.at(it->source);
+      source.kept_whole |= copy.kept_whole;
+      source.constant_reads |= copy.constant_reads;
       if (copy.last_use > source.last_use) {
         source.last_use = copy.last_use;
         source.last_user = copy.last_user;
@@ -117,6 +119,17 @@ class GatherLocalMatrixCopies : public BasicStmtVisitor {
     bool only_read{true};
     // Whether a statement of unknown effect takes the address.
     bool escapes{false};
+    // Whether scalarization keeps the variable whole in memory: an element is
+    // addressed by an index that is not a constant, or a native tensor
+    // operation takes the variable.
+    bool kept_whole{false};
+    // Whether it is read by constant indices: through the address of an
+    // element or of a swizzle, or whole for a use other than a store into
+    // another local matrix. An atomic operation reads too: demote_atomics
+    // turns it into a load and a store. A plain store does not count. Has a
+    // meaning only if the variable is not kept whole: reads at other indices
+    // are not told apart.
+    bool constant_reads{false};
     int first_use{std::numeric_limits<int>::max()};
     int last_use{0};
     Stmt *last_user{nullptr};
@@ -127,6 +140,7 @@ class GatherLocalMatrixCopies : public BasicStmtVisitor {
   struct WholeLoad {
     int position;
     int num_uses;
+    AllocaStmt *variable;
   };
 
   // The statements that the offload pass turns into parallel tasks when they
@@ -151,6 +165,10 @@ class GatherLocalMatrixCopies : public BasicStmtVisitor {
       }
       if (auto it = whole_loads_.find(op); it != whole_loads_.end()) {
         it->second.num_uses++;
+        auto *store = stmt->cast<LocalStoreStmt>();
+        if (!store || !get_local_matrix(store->dest)) {
+          variables_.at(it->second.variable).constant_reads = true;
+        }
       }
       if (auto it = variable_of_.find(op); it != variable_of_.end()) {
         record_use(stmt, op, it->second);
@@ -179,13 +197,21 @@ class GatherLocalMatrixCopies : public BasicStmtVisitor {
     var.last_user = stmt;
     if (stmt->is<LocalLoadStmt>()) {
       if (ptr == alloca) {
-        whole_loads_[stmt] = {position_, 0};
+        whole_loads_[stmt] = {position_, 0, alloca};
+      } else {
+        var.constant_reads = true;
       }
       return;
     }
-    if (stmt->is<MatrixPtrStmt>()) {
+    if (auto *element = stmt->cast<MatrixPtrStmt>()) {
+      if (!element->offset->is<ConstStmt>()) {
+        var.kept_whole = true;
+      }
       variable_of_[stmt] = alloca;
       return;
+    }
+    if (stmt->is<NwTensorOpStmt>()) {
+      var.kept_whole = true;
     }
 
     // Everything else may write the variable. A statement that only forms
@@ -205,6 +231,9 @@ class GatherLocalMatrixCopies : public BasicStmtVisitor {
     // keep it.
     auto *atomic = stmt->cast<AtomicOpStmt>();
     const bool is_atomic = atomic && atomic->dest == ptr && atomic->val != ptr;
+    if (is_atomic) {
+      var.constant_reads = true;
+    }
     if (!is_store && !is_atomic && !stmt->is<FuncCallStmt>() &&
         !stmt->is<NwTensorOpStmt>()) {
       var.escapes = true;
@@ -218,6 +247,15 @@ class GatherLocalMatrixCopies : public BasicStmtVisitor {
     // all threads. A copy made inside the loop belongs to one thread: it can
     // stay in a register, and a write by another thread does not reach it.
     if (!copy.only_read || source.escapes || source.task != c.task) {
+      return false;
+    }
+    // Scalarization splits a local matrix into scalars, which then stay in
+    // registers, only if it is not kept whole. The reads of both variables go
+    // to one: if only one of them is kept whole, the reads by constant
+    // indices of the other would go to memory, and loads from memory are not
+    // merged as the scalars are.
+    if (copy.kept_whole != source.kept_whole &&
+        (copy.kept_whole ? source : copy).constant_reads) {
       return false;
     }
     // The load, the store and the reads must run in this order each time the
@@ -297,7 +335,9 @@ namespace irpass {
 // name, is a variable that receives a copy of another one. Where both hold the
 // same value at every read of the copy, the reads go to the original and the
 // copy is removed. eliminate_immutable_local_vars forwards the stored value
-// instead, which is impossible for a variable that is read by index.
+// instead, which is impossible for a variable that is read by index. A copy
+// also stays where it would be split into scalars and the original would not,
+// or the reverse, and the one that would be split is read by constant indices.
 void eliminate_local_matrix_copies(IRNode *root) {
   TI_AUTO_PROF;
   auto copies = GatherLocalMatrixCopies(root->as<Block>()).run();

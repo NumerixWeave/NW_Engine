@@ -608,4 +608,69 @@ TEST_F(StorageAliasingTest, MayDeactivate) {
       irpass::analysis::may_deactivate(deactivation, element(array(2), k)));
 }
 
+static void call_external(Block *block, Stmt *variable) {
+  block->push_back<ExternalFuncCallStmt>(
+      ExternalFuncCallStmt::BITCODE, nullptr, "", nullptr, "",
+      std::vector<Stmt *>{variable}, std::vector<Stmt *>{});
+}
+
+static Stmt *global_variable(Block *block, std::size_t offset) {
+  DataType type = PrimitiveType::i32;
+  type.set_is_pointer(true);
+  return block->push_back<GlobalTemporaryStmt>(offset, type);
+}
+
+// A local variable that several tasks use is a GlobalTemporaryStmt.
+TEST(ExternalCallAliasing, SimplifyKeepsALoadAfterTheCall) {
+  for (bool advanced : {false, true}) {
+    CompileConfig config;
+    config.advanced_optimization = advanced;
+    Block block;
+    auto *variable = global_variable(&block, 0);
+    auto *result = global_variable(&block, 8);
+    auto *first = block.push_back<GlobalLoadStmt>(variable);
+    call_external(&block, variable);
+    auto *second = block.push_back<GlobalLoadStmt>(variable);
+    auto *sum =
+        block.push_back<BinaryOpStmt>(BinaryOpType::add, first, second);
+    block.push_back<GlobalStoreStmt>(result, sum);
+    irpass::type_check(&block, config);
+    irpass::simplify(&block, config);
+    int loads = 0;
+    for (auto &stmt : block.statements) {
+      loads += stmt->is<GlobalLoadStmt>();
+    }
+    EXPECT_EQ(loads, 2);
+  }
+}
+
+TEST(ExternalCallAliasing, AVariableOfTheCallIsNotCachedInALoop) {
+  for (bool is_passed : {false, true}) {
+    CompileConfig config;
+    OffloadedStmt offload(OffloadedStmt::TaskType::serial, Arch::x64, nullptr);
+    auto *body = offload.body.get();
+    auto *variable = global_variable(body, 0);
+    auto *other = global_variable(body, 8);
+    auto *begin = body->push_back<ConstStmt>(TypedConstant(0));
+    auto *end = body->push_back<ConstStmt>(TypedConstant(4));
+    auto add_loop = [&](Block *block) {
+      return block
+          ->push_back<RangeForStmt>(begin, end, std::make_unique<Block>(),
+                                    /*is_bit_vectorized=*/false,
+                                    /*num_cpu_threads=*/1, /*block_dim=*/0,
+                                    /*strictly_serialized=*/true)
+          ->as<RangeForStmt>()
+          ->body.get();
+    };
+    auto *loop = add_loop(add_loop(body));
+    auto *value = loop->push_back<GlobalLoadStmt>(variable);
+    auto *sum = loop->push_back<BinaryOpStmt>(BinaryOpType::add, value, end);
+    loop->push_back<GlobalStoreStmt>(variable, sum);
+    call_external(loop, is_passed ? variable : other);
+    irpass::type_check(&offload, config);
+    EXPECT_EQ(irpass::cache_loop_invariant_global_vars(&offload, config),
+              !is_passed);
+  }
+}
+
 }  // namespace taichi::lang

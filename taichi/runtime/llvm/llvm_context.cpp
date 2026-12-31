@@ -276,6 +276,12 @@ std::unique_ptr<llvm::Module> LlvmModuleBitcodeLoader::load(
   TI_ERROR_IF(!ifs, "Bitcode file ({}) not found.", bitcode_path_);
   std::string bitcode(std::istreambuf_iterator<char>(ifs),
                       (std::istreambuf_iterator<char>()));
+  return parse(bitcode, ctx);
+}
+
+std::unique_ptr<llvm::Module> LlvmModuleBitcodeLoader::parse(
+    const std::string &bitcode,
+    llvm::LLVMContext *ctx) const {
   auto runtime =
       parseBitcodeFile(llvm::MemoryBufferRef(bitcode, buffer_id_), *ctx);
   if (!runtime) {
@@ -308,6 +314,16 @@ std::unique_ptr<llvm::Module> module_from_bitcode_file(
       .set_buffer_id("runtime_bitcode")
       .set_inline_funcs(true)
       .load(ctx);
+}
+
+std::unique_ptr<llvm::Module> module_from_bitcode(const std::string &bitcode,
+                                                  const std::string &name,
+                                                  llvm::LLVMContext *ctx) {
+  LlvmModuleBitcodeLoader loader;
+  return loader.set_bitcode_path(name)
+      .set_buffer_id("runtime_bitcode")
+      .set_inline_funcs(true)
+      .parse(bitcode, ctx);
 }
 
 // The goal of this function is to rip off huge libdevice functions that are not
@@ -364,14 +380,13 @@ std::unique_ptr<llvm::Module> TaichiLLVMContext::clone_runtime_module() {
   return cloned;
 }
 
-// Links |source| into the module of |linker|, whose context is |context|, and
-// returns the errors of the linker, empty if there was none. The linker
-// reports an error to the context, which ends the process if no handler takes
-// it. A handler takes the errors of the linker during this call only; any
-// other diagnostic goes where it went before.
-static std::string link_needed_functions(llvm::LLVMContext &context,
-                                         llvm::Linker &linker,
-                                         std::unique_ptr<llvm::Module> source) {
+// The linker reports an error to the context, which ends the process if no
+// handler takes it. A handler takes the errors of the linker during this call
+// only; any other diagnostic goes where it went before.
+std::string link_into(llvm::LLVMContext &context,
+                      llvm::Linker &linker,
+                      std::unique_ptr<llvm::Module> source,
+                      unsigned flags) {
   struct Handler : llvm::DiagnosticHandler {
     std::unique_ptr<llvm::DiagnosticHandler> previous;
     std::string errors;
@@ -391,12 +406,60 @@ static std::string link_needed_functions(llvm::LLVMContext &context,
   auto *handler = owned.get();
   handler->previous = context.getDiagnosticHandler();
   context.setDiagnosticHandler(std::move(owned));
-  const bool failed = linker.linkInModule(
-      std::move(source),
-      llvm::Linker::LinkOnlyNeeded | llvm::Linker::OverrideFromSrc);
+  const bool failed = linker.linkInModule(std::move(source), flags);
   auto errors = std::move(handler->errors);
   context.setDiagnosticHandler(std::move(handler->previous));
   return failed && errors.empty() ? "unknown linker error" : errors;
+}
+
+// Links the engine library |library| into |module|.
+static void link_library(llvm::Module &module,
+                         std::unique_ptr<llvm::Module> library,
+                         const std::string &name) {
+  llvm::Linker linker(module);
+  const auto errors = link_into(module.getContext(), linker,
+                                std::move(library), llvm::Linker::None);
+  TI_ERROR_IF(!errors.empty(), "{} linking failure: {}", name, errors);
+}
+
+static std::string link_needed_functions(llvm::LLVMContext &context,
+                                         llvm::Linker &linker,
+                                         std::unique_ptr<llvm::Module> source) {
+  return link_into(
+      context, linker, std::move(source),
+      llvm::Linker::LinkOnlyNeeded | llvm::Linker::OverrideFromSrc);
+}
+
+void strip_module_properties(llvm::Module *module) {
+  if (auto *flags = module->getModuleFlagsMetadata()) {
+    // Without this one LLVM drops the debug information with a warning.
+    std::vector<llvm::MDNode *> kept;
+    for (auto *flag : flags->operands()) {
+      auto *key = llvm::dyn_cast_or_null<llvm::MDString>(
+          flag->getOperand(1).get());
+      if (key && key->getString() == "Debug Info Version") {
+        kept.push_back(flag);
+      }
+    }
+    flags->clearOperands();
+    for (auto *flag : kept) {
+      flags->addOperand(flag);
+    }
+  }
+  for (const char *name :
+       {"nvvm.annotations", "nvvmir.version", "llvm.ident", "llvm.commandline",
+        "llvm.linker.options", "opencl.ocl.version", "opencl.spir.version"}) {
+    if (auto *metadata = module->getNamedMetadata(name)) {
+      module->eraseNamedMetadata(metadata);
+    }
+  }
+  // Symbols in these lists stay external and would clash when the tasks of a
+  // kernel that call the same body are joined.
+  for (const char *name : {"llvm.used", "llvm.compiler.used"}) {
+    if (auto *list = module->getNamedGlobal(name)) {
+      list->eraseFromParent();
+    }
+  }
 }
 
 // The native ti.nw bodies of runtime_module/nw_tensor_ops.h: the extern "C"
@@ -798,11 +861,7 @@ void TaichiLLVMContext::link_module_with_custom_cuda_library(
             get_this_thread_context());
 
     module->setDataLayout(cuda_library_module->getDataLayout());
-    bool failed =
-        llvm::Linker::linkModules(*module, std::move(cuda_library_module));
-    if (failed) {
-      TI_ERROR("cuda_runtime.bc linking failure.");
-    }
+    link_library(*module, std::move(cuda_library_module), "cuda_runtime.bc");
   }
 }
 
@@ -825,10 +884,7 @@ void TaichiLLVMContext::link_module_with_cuda_libdevice(
   strip_nvvmir_version(libdevice_module.get());
   module->setDataLayout(libdevice_module->getDataLayout());
 
-  bool failed = llvm::Linker::linkModules(*module, std::move(libdevice_module));
-  if (failed) {
-    TI_ERROR("CUDA libdevice linking failure.");
-  }
+  link_library(*module, std::move(libdevice_module), "CUDA libdevice");
 
   // Make sure all libdevice functions are linked
   for (auto func_name : libdevice_function_names) {
@@ -876,11 +932,8 @@ void TaichiLLVMContext::link_module_with_amdgpu_libdevice(
         f.setLinkage(llvm::Function::CommonLinkage);
     }
 
-    bool failed =
-        llvm::Linker::linkModules(*module, std::move(libdevice_module));
-    if (failed) {
-      TI_ERROR("AMDGPU libdevice linking failure.");
-    }
+    link_library(*module, std::move(libdevice_module),
+                 "AMDGPU libdevice " + libdevice);
   }
 #endif
 }
@@ -1290,14 +1343,20 @@ LLVMCompiledKernel TaichiLLVMContext::link_compiled_tasks(
         datum->module.get(), linking_context_data->llvm_context);
     clone_profiler.stop();
     taichi::ScopedProfiler link_profiler("link_tasks_link_task_module");
-    linker.linkInModule(std::move(task_module));
+    const auto task_errors =
+        link_into(*linking_context_data->llvm_context, linker,
+                  std::move(task_module), llvm::Linker::None);
+    TI_ERROR_IF(!task_errors.empty(), "Cannot link the tasks of a kernel: {}",
+                task_errors);
     link_profiler.stop();
   }
   for (auto tree_id : used_tree_ids) {
     TI_PROFILER("link_tasks_clone_and_link_struct_module");
-    linker.linkInModule(
-        llvm::CloneModule(*linking_context_data->struct_modules[tree_id]),
-        llvm::Linker::LinkOnlyNeeded | llvm::Linker::OverrideFromSrc);
+    const auto struct_errors = link_needed_functions(
+        *linking_context_data->llvm_context, linker,
+        llvm::CloneModule(*linking_context_data->struct_modules[tree_id]));
+    TI_ERROR_IF(!struct_errors.empty(), "Cannot link a struct module: {}",
+                struct_errors);
   }
   // Before the runtime, which defines the functions that the bodies call.
   if (!link_nw_native_bodies(linker, mod.get())) {

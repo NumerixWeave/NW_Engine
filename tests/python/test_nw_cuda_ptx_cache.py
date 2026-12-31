@@ -170,7 +170,7 @@ def triple(x: ti.i32) -> ti.i32:
         setup = """builder = ti.lang.source_builder.SourceBuilder.from_source(
     'extern "C" void triple(int *a, int *b) { *b = *a * 3 + 1; }')
 """
-        body = "b = 0\n    builder.triple(a, b)\n    return b"
+        body = "x = a\n    b = 0\n    builder.triple(x, b)\n    return b"
     monkeypatch.delenv("TI_NW_CUDA_PTX_CACHE", raising=False)
     decorator = "@ti.kernel"
     script = probe._SCRIPT.replace(decorator, setup + "\n" + decorator).replace("return a * 3 + 1", body)

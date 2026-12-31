@@ -455,6 +455,7 @@ user_api[ti.nw] = [
     "cuda_stream",
     "device_buffer",
     "elements",
+    "external",
     "grid",
     "kinematics",
     "linalg",
@@ -477,6 +478,15 @@ user_api[ti.nw.sparse] = [
     "csr_to_bsr_values_into",
     "spgemm_values_into",
     "symmetric_average_into",
+]
+# Its __all__ is load_pack only. The classes are the types of what a pack returns.
+user_api[ti.nw.external] = [
+    "ExternalOperation",
+    "ExternalPack",
+    "OutputCheck",
+    "PackCheck",
+    "Parameter",
+    "load_pack",
 ]
 user_api[ti.nw.kinematics] = [
     "STATUS_INVERTED",

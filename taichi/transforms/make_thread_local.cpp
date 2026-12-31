@@ -78,6 +78,14 @@ std::vector<std::pair<T *, AtomicOpType>> find_global_reduction_destinations(
                         dest.second == AtomicOpType::add) ||
                        atomic->op_type == dest.second);
             }
+          } else if (auto call = stmt->cast<ExternalFuncCallStmt>()) {
+            // The function can read and write the variables it is given.
+            for (auto *operand : call->get_operands()) {
+              if (operand && operand->ret_type.is_pointer() &&
+                  irpass::analysis::maybe_same_address(operand, dest.first)) {
+                return true;
+              }
+            }
           }
           for (auto &op : stmt->get_operands()) {
             if (op == nullptr)

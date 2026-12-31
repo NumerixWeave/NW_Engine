@@ -1,5 +1,95 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `ti.lang.source_builder.SourceBuilder` accepts `arch=ti.arm64` on Linux and
+  macOS, for bitcode, LLVM IR, C and C++ sources and shared libraries.
+
+- **Experimental:** `ti.nw.external.load_pack(folder)` loads an operation whose
+  body is LLVM bitcode for x64, arm64 or cuda. A manifest in the folder gives the
+  types and shapes, the SHA-256 of every file and test cases; the engine checks
+  them and the rules for bodies. It is no sandbox, so load only packs that you
+  trust. The names and the manifest may change in a later release.
+  `ti.nw.CAPABILITIES_VERSION` is 87. The docstring of `ti.nw.external` describes
+  how to make a pack.
+
+  ```python
+  affine = ti.nw.external.load_pack("demo_affine").operation
+
+  @ti.kernel
+  def run(x: ti.f64) -> ti.f64:
+      return affine(2.0, x, 1.0)
+  ```
+
+### Fixed: wrong values
+
+- **Wrong values:** a kernel that calls external code through
+  `ti.lang.source_builder.SourceBuilder` could return an old or a wrong result:
+  with bitcode, after the file had changed under the same name, in the same or
+  in a new process; with a shared library, when a kernel of the same form had
+  called another function before. The cache now goes by the content of the
+  bitcode and the address of the function. The bitcode is read once, when the
+  `SourceBuilder` is made, and a missing file or a failed compiler run is
+  reported then. Kernels that call a shared library are no longer stored on
+  disk; those that call bitcode are compiled again once. NW Engine 0.2.0 and
+  earlier have the fault.
+
+- **Wrong values:** when a local variable was passed to external code through
+  `SourceBuilder` and a later parallel loop of the kernel also used it, the
+  compiler could miss that the external function writes it. A load after the
+  call could then give the value from before the call.
+
+- **Wrong values:** on x86-64, a function of a shared library that is called
+  through `SourceBuilder` with an integer of 8 or 16 bits or a bool could read
+  wrong upper bits, if Clang had compiled it with optimization. The kernel now
+  extends these integers.
+
+- Two kernels that differ only in the bodies or the order of the `ti.real_func`
+  functions they call no longer share a cache entry.
+
+### Fixed: errors
+
+- On an ARM64 host, `SourceBuilder` with `arch=ti.cuda` uses `clang++` if there is
+  no `clang++-10`, as with `arch=ti.arm64`. When no compiler is found, the error
+  says so on every host; it was a `TypeError`.
+
+- A whole local vector or matrix can now be passed to external bitcode. With
+  the default `real_matrix_scalarize=True` such a kernel failed to compile with
+  "IR broken: stmt ExternalFuncCallStmt cannot have operand AllocaStmt". The
+  function receives the elements contiguous and in row-major order.
+
+- These wrong uses of external bitcode through `SourceBuilder` are now Python
+  errors that name the file: a wrong number of arguments, which crashed the
+  process; two bodies with one symbol in one parallel loop, which ended it; an
+  argument of the wrong type, which could give wrong values; and a global
+  variable that is initialised by code at program start, which stayed zero. A
+  type is checked only where the bitcode shows it. The docstring of
+  `SourceBuilder` lists what is not checked; a faulty function can still end the
+  process.
+
+- **Changed:** bitcode for the processor of the host is no longer accepted with
+  `arch=ti.cuda`. Compile it for `nvptx64-nvidia-cuda`.
+
+- Bitcode that Clang made from CUDA source (`.cu`) now compiles.
+
+### Fixed: speed
+
+- Kernels that fill a local matrix in a loop that is not `ti.static` and pass it
+  to `ti.func`s that read it by constant indices could be slower in 0.2.0: a
+  phase-field kernel of this form (explicit time steps) took up to 1.4 times as
+  long as without the removal of matrix copies that 0.2.0 introduced. The reads
+  went to the original matrix, which has to stay in memory, and the compiler
+  repeated operations on its entries. A copy is now kept when exactly
+  one of the copy and the original can be split into scalars and that one is
+  read by constant indices. A matrix can be split if all its indices are
+  constants and no native `ti.nw` operation takes it. Reading it whole or
+  through a swizzle and updating it with `+=` or another atomic operation count
+  as such reads; a plain store does not. All other copies that 0.2.0 removes are
+  still removed. Results do not change, except that with `fast_math` the last
+  digits can differ.
+
 ## 0.2.0 (2026-12-30)
 
 Changes since 0.1.0. The first part lists faults that gave wrong values without

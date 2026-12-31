@@ -197,7 +197,7 @@ def test_rows_match_the_assembled_operator(dtype, dim, scheme, spacing):
     D, u = _random_patches(rng, n, dim, dtype)
     h = _spacings(rng, n, dim, scheme).astype(_np(dtype))
     if spacing == "python":
-        # One compiled spacing for every row: a tuple per axis, or a number.
+        # One compiled spacing for every row, either a tuple of axis spacings or a scalar.
         h[:] = h[0]
         value = tuple(float(x) for x in h[0]) if per_axis and dim > 1 else float(h[0, 0])
         got, status = _rows(dtype, D, u, ("python", value), scheme)

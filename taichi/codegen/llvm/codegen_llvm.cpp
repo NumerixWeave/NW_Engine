@@ -2577,37 +2577,152 @@ void TaskCodeGenLLVM::visit(LoopUniqueStmt *stmt) {
   llvm_val[stmt] = llvm_val[stmt->input];
 }
 
+// The name in a task module of a symbol that belongs to |bitcode| alone.
+static std::string private_external_name(const ExternalBitcode &bitcode,
+                                         const std::string &name) {
+  return fmt::format("external_{}_{}", bitcode.hash.substr(0, 16), name);
+}
+
+// Clang for ARM64 Linux lets atomic operations call helper functions of the
+// compiler's own library ("outline atomics"). Those are hidden in every program
+// and library, so the JIT cannot find them. Without the feature the operations
+// are instructions.
+static void use_atomic_instructions(llvm::Module *module) {
+  for (auto &function : *module) {
+    if (!function.hasFnAttribute("target-features")) {
+      continue;
+    }
+    auto features =
+        function.getFnAttribute("target-features").getValueAsString().str();
+    const auto position = features.find("+outline-atomics");
+    if (position != std::string::npos) {
+      features[position] = '-';
+      function.addFnAttr("target-features", features);
+    }
+  }
+}
+
+// Apple's Clang lets every function with a large stack frame call
+// __chkstk_darwin ("probe-stack"). LLVM ends the compilation for ARM64 at any
+// value but "inline-asm", also in a kernel, which gets the attribute of a body
+// that is inlined into it; for x86-64 it calls a function that only macOS has.
+// The probes compute nothing. They only make a frame that runs past the end of
+// the stack fail at once, and the engine's own code has none.
+static void remove_stack_probes(llvm::Module *module) {
+  for (auto &function : *module) {
+    function.removeFnAttr("probe-stack");
+    // The distance between two probes.
+    function.removeFnAttr("stack-probe-size");
+  }
+}
+
+// Two kinds of symbols get a name of their own: static, inline and weak ones,
+// which may differ between bodies although they have one name, and ones with
+// the name of an engine function, which would replace that function in the
+// task. A body cannot use such a symbol of another body. The remaining ones,
+// strong definitions with a name that the engine does not use, keep their
+// names: a body can use what another one defines, and two bodies that define
+// the same one are an error.
+void TaskCodeGenLLVM::link_external_bitcode(ExternalFuncCallStmt *stmt) {
+  const auto &bitcode = *stmt->bitcode;
+  if (!linked_modules.insert(bitcode.hash).second) {
+    return;
+  }
+  auto body = module_from_bitcode(bitcode.bytes, bitcode.name, llvm_context);
+  auto *runtime = tlctx->get_this_thread_runtime_module();
+  body->setTargetTriple(runtime->getTargetTriple());
+  body->setDataLayout(runtime->getDataLayout());
+  strip_module_properties(body.get());
+  if (arch_is_cpu(current_arch())) {
+    remove_stack_probes(body.get());
+  }
+  if (current_arch() == Arch::arm64) {
+    use_atomic_instructions(body.get());
+  }
+
+  auto is_engine_symbol = [&](const std::string &name) {
+    // The native ti.nw bodies and the struct-for functions are linked later.
+    if (name.rfind("nw_", 0) == 0 ||
+        name.rfind("parallel_struct_for", 0) == 0 ||
+        runtime->getNamedValue(name)) {
+      return true;
+    }
+    auto *existing = module->getNamedValue(name);
+    return existing && !existing->isDeclaration() &&
+           external_symbols.count(name) == 0;
+  };
+  std::vector<llvm::GlobalValue *> symbols;
+  for (auto &symbol : body->global_values()) {
+    if (symbol.hasName() && !symbol.isDeclarationForLinker() &&
+        !symbol.hasAppendingLinkage() &&
+        !symbol.getName().starts_with("llvm.")) {
+      symbols.push_back(&symbol);
+    }
+  }
+  for (auto *symbol : symbols) {
+    const auto name = symbol->getName().str();
+    if (auto *object = llvm::dyn_cast<llvm::GlobalObject>(symbol)) {
+      object->setComdat(nullptr);
+    }
+    if (symbol->hasLocalLinkage()) {
+      symbol->setName(private_external_name(bitcode, name));
+    } else if (symbol->isDiscardableIfUnused() || symbol->hasWeakLinkage() ||
+               is_engine_symbol(name)) {
+      // External, because the linker leaves out an unused inline function that
+      // a later statement may call.
+      symbol->setLinkage(llvm::GlobalValue::ExternalLinkage);
+      symbol->setName(private_external_name(bitcode, name));
+    } else {
+      const auto [it, is_new] = external_symbols.emplace(name, stmt->bitcode);
+      if (!is_new) {
+        ErrorEmitter(
+            TaichiSyntaxError(), stmt,
+            fmt::format("{} and {} both define the symbol {}, and one parallel "
+                        "loop or serial part of the kernel calls both. Rename "
+                        "it in one of them or make it static",
+                        it->second->label(), bitcode.label(), name));
+      }
+    }
+  }
+
+  llvm::Linker linker(*module);
+  const auto errors = link_into(*llvm_context, linker, std::move(body),
+                                llvm::Linker::None);
+  TI_ERROR_IF(!errors.empty(), "Cannot link {}: {}", bitcode.label(), errors);
+}
+
 void TaskCodeGenLLVM::visit_call_bitcode(ExternalFuncCallStmt *stmt) {
   TI_ASSERT(stmt->type == ExternalFuncCallStmt::BITCODE);
   std::vector<llvm::Value *> arg_values;
   for (const auto &s : stmt->arg_stmts)
     arg_values.push_back(llvm_val[s]);
-  // Link external module to the core module
-  if (linked_modules.find(stmt->bc_filename) == linked_modules.end()) {
-    linked_modules.insert(stmt->bc_filename);
-    std::unique_ptr<llvm::Module> external_module =
-        module_from_bitcode_file(stmt->bc_filename, llvm_context);
-    auto *func_ptr = external_module->getFunction(stmt->bc_funcname);
-    TI_ASSERT_INFO(func_ptr != nullptr, "{} is not found in {}.",
-                   stmt->bc_funcname, stmt->bc_filename);
-    auto link_error =
-        llvm::Linker::linkModules(*module, std::move(external_module));
-    TI_ASSERT(!link_error);
+  link_external_bitcode(stmt);
+  auto *function = module->getFunction(
+      private_external_name(*stmt->bitcode, stmt->bc_funcname));
+  if (!function) {
+    function = module->getFunction(stmt->bc_funcname);
   }
-  // Retrieve function again. Do it here to detect name conflicting.
-  auto *func_ptr = module->getFunction(stmt->bc_funcname);
-  // Convert pointer type from a[n * m] to a[n][m]
-  for (int i = 0; i < func_ptr->getFunctionType()->getNumParams(); ++i) {
-    TI_ASSERT_INFO(func_ptr->getArg(i)->getType()->getTypeID() ==
-                       arg_values[i]->getType()->getTypeID(),
-                   "TypeID {} != {} with {}",
-                   (int)func_ptr->getArg(i)->getType()->getTypeID(),
-                   (int)arg_values[i]->getType()->getTypeID(), i);
-    auto tmp_value = arg_values[i];
-    arg_values[i] =
-        builder->CreatePointerCast(tmp_value, func_ptr->getArg(i)->getType());
+  // The frontend refuses these calls with a better message if the bitcode was
+  // made by ExternalBitcode::load().
+  TI_ERROR_IF(!function || function->isDeclaration(), "{} is not defined in {}",
+              stmt->bc_funcname, stmt->bitcode->label());
+  const auto num_params = function->getFunctionType()->getNumParams();
+  TI_ERROR_IF(arg_values.size() < num_params ||
+                  (arg_values.size() > num_params && !function->isVarArg()),
+              "{} of {} expects {} arguments, {} given", stmt->bc_funcname,
+              stmt->bitcode->label(), num_params, arg_values.size());
+  for (int i = 0; i < (int)num_params; ++i) {
+    auto *type = function->getArg(i)->getType();
+    TI_ERROR_IF(!type->isPointerTy() ||
+                    !arg_values[i]->getType()->isPointerTy(),
+                "Argument {} of {} of {} is not an address", i + 1,
+                stmt->bc_funcname, stmt->bitcode->label());
+    arg_values[i] = builder->CreatePointerCast(arg_values[i], type);
   }
-  call(func_ptr, arg_values);
+  // The result of the function, if it has one, is not used.
+  auto *result = call(function, arg_values);
+  llvm::cast<llvm::CallInst>(result)->setCallingConv(
+      function->getCallingConv());
 }
 
 void TaskCodeGenLLVM::visit_call_shared_object(ExternalFuncCallStmt *stmt) {
@@ -2633,7 +2748,20 @@ void TaskCodeGenLLVM::visit_call_shared_object(ExternalFuncCallStmt *stmt) {
 
   auto addr = tlctx->get_constant((std::size_t)stmt->so_func);
   auto func = builder->CreateIntToPtr(addr, func_ptr_type);
-  call(func, func_type, arg_values);
+  auto *result =
+      llvm::cast<llvm::CallInst>(call(func, func_type, arg_values));
+  // The function may rely on the caller to extend integers of less than 32
+  // bits. ARM64 macOS demands it of the caller, and code of Clang for x86-64
+  // expects it. ARM64 Linux demands it only for bool, up to 8 bits; there the
+  // function ignores the other upper bits.
+  for (int i = 0; i < (int)stmt->arg_stmts.size(); ++i) {
+    const auto type = stmt->arg_stmts[i]->ret_type;
+    if (type->is<PrimitiveType>() && is_integral(type) &&
+        data_type_bits(type) < 32) {
+      result->addParamAttr(i, is_signed(type) ? llvm::Attribute::SExt
+                                              : llvm::Attribute::ZExt);
+    }
+  }
 }
 
 void TaskCodeGenLLVM::visit(ExternalFuncCallStmt *stmt) {

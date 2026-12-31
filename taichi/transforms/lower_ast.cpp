@@ -530,7 +530,7 @@ class LowerAST : public IRVisitor {
     auto ctx = make_flatten_ctx();
     TI_ASSERT((int)(stmt->so_func != nullptr) +
                   (int)(!stmt->asm_source.empty()) +
-                  (int)(!stmt->bc_filename.empty()) ==
+                  (int)(stmt->bitcode != nullptr) ==
               1);
     std::vector<Stmt *> arg_statements, output_statements;
     if (stmt->so_func != nullptr || !stmt->asm_source.empty()) {
@@ -543,7 +543,7 @@ class LowerAST : public IRVisitor {
       ctx.push_back(std::make_unique<ExternalFuncCallStmt>(
           (stmt->so_func != nullptr) ? ExternalFuncCallStmt::SHARED_OBJECT
                                      : ExternalFuncCallStmt::ASSEMBLY,
-          stmt->so_func, stmt->asm_source, "", "", arg_statements,
+          stmt->so_func, stmt->asm_source, nullptr, "", arg_statements,
           output_statements));
     } else {
       for (auto &s : stmt->args) {
@@ -552,11 +552,26 @@ class LowerAST : public IRVisitor {
               TaichiSyntaxError(), stmt,
               "external func call via bitcode must pass in local variables.");
         }
-        arg_statements.push_back(flatten_lvalue(s, &ctx));
+        auto *arg = flatten_lvalue(s, &ctx);
+        // The index of a loop is a value, except in a range-for with a break,
+        // which keeps it in a variable.
+        if (arg->is<LoopIndexStmt>() || arg->is<BinaryOpStmt>()) {
+          ErrorEmitter(
+              TaichiSyntaxError(), stmt,
+              fmt::format("Argument {} of {} of {} is a loop index, which has "
+                          "no address: assign it to a local variable and pass "
+                          "that",
+                          arg_statements.size() + 1, stmt->bc_funcname,
+                          stmt->bitcode->name));
+        }
+        arg_statements.push_back(arg);
       }
-      ctx.push_back(std::make_unique<ExternalFuncCallStmt>(
-          ExternalFuncCallStmt::BITCODE, nullptr, "", stmt->bc_filename,
-          stmt->bc_funcname, arg_statements, output_statements));
+      auto call = std::make_unique<ExternalFuncCallStmt>(
+          ExternalFuncCallStmt::BITCODE, nullptr, "", stmt->bitcode,
+          stmt->bc_funcname, arg_statements, output_statements);
+      // For errors that only code generation can find.
+      call->dbg_info = stmt->dbg_info;
+      ctx.push_back(std::move(call));
     }
     replace_frontend_stmt(stmt, std::move(ctx.stmts));
   }

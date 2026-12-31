@@ -250,7 +250,7 @@ def test_wrong_shape(op):
 
 
 def _public_results(dtype, native):
-    """Every public operation with a native= keyword on regular and failing points."""
+    """Six native-capable kinematics operations on regular and failing points."""
     fp = np.float32 if dtype == ti.f32 else np.float64
     rng = np.random.default_rng(1771)
     count = 24

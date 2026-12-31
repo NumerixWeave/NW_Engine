@@ -3,9 +3,9 @@
 """Whole-field operations on existing Taichi fields.
 
 The updates add_abs, clamp_upper, elementwise_max and lincomb also accept Taichi ndarrays.
-For the other operations the operands are ``ti.field``, ``ti.Vector.field`` and ``ti.Matrix.field`` objects
-used in place: nothing is converted to an ndarray, NumPy or Torch, and operand
-data is never copied. Scalar coefficients can be numbers or 0-D float fields. Linear combinations
+Lane reductions and rank folds also accept contiguous arrays and tensors. Other operations use
+scalar, vector or matrix fields in place. Scalar coefficients can be numbers or 0-D float
+fields. Linear combinations
 can also use field or ndarray diagonals. Scalar reduction results live in 0-D fields
 (``ti.field(dtype, shape=())``), so a reduction can feed a later update without
 a device-to-host read. The only scratch memory is the partial sums of the
@@ -54,7 +54,8 @@ whose SNode path holds only ``dense`` levels, scalar or with every component of
 a vector/matrix field under one ``dense`` cell (AoS) or each under its own
 ``dense`` chain of the same shape (SoA), any number of dimensions and any index
 offset, element type f32 or f64. Sparse levels (``pointer``, ``bitmasked``,
-``dynamic``, ``hash``), quantized types, struct fields and (except for the four updates above) ndarrays raise
+``dynamic``, ``hash``), quantized types, struct fields and ndarrays (except for the four
+updates, lane reductions and rank folds) raise
 :class:`FieldLayoutError` instead of being handled approximately.
 
 Compiled kernels are shared between fields where the storage allows it. On the

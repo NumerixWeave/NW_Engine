@@ -100,4 +100,29 @@ TEST_F(MakeThreadLocalTest, CellOrComponentOfTheIteration) {
   EXPECT_EQ(offload.tls_prologue, nullptr);
 }
 
+// A variable that several tasks use, or a component of a matrix at offset 0.
+TEST_F(MakeThreadLocalTest, VariableOfAnExternalCall) {
+  for (bool is_passed : {false, true}) {
+    OffloadedStmt loop(OffloadedStmt::TaskType::range_for, Arch::x64, nullptr);
+    auto *one = loop.body->push_back<ConstStmt>(TypedConstant(1.0f));
+    auto variable = [&](std::size_t offset, DataType type) {
+      type.set_is_pointer(true);
+      return loop.body->push_back<GlobalTemporaryStmt>(offset, type);
+    };
+    auto *sum = variable(4, PrimitiveType::f32);
+    auto *atomic =
+        loop.body->push_back<AtomicOpStmt>(AtomicOpType::add, sum, one)
+            ->as<AtomicOpStmt>();
+    // The matrix covers the bytes 0 to 8, or 16 to 24.
+    auto *matrix =
+        variable(is_passed ? 0 : 16,
+                 TypeFactory::create_tensor_type({2}, PrimitiveType::f32));
+    loop.body->push_back<ExternalFuncCallStmt>(
+        ExternalFuncCallStmt::BITCODE, nullptr, "", nullptr, "",
+        std::vector<Stmt *>{matrix}, std::vector<Stmt *>{});
+    irpass::make_thread_local(&loop, CompileConfig());
+    EXPECT_EQ(atomic->dest->is<ThreadLocalPtrStmt>(), !is_passed);
+  }
+}
+
 }  // namespace taichi::lang

@@ -114,7 +114,8 @@ def resource_usage(text):
 
 def ptxas_report(path, scratch):
     """Registers and stack of the kernels of a PTX file as the device compiler allocates them,
-    for the target the file names; what is missing or was refused when there are none."""
+    for the target the file names. Missing tools give an empty report.
+    A tool that fails or times out gives a message that says so."""
     ptxas, cuobjdump = shutil.which("ptxas"), shutil.which("cuobjdump")
     if ptxas is None or cuobjdump is None:
         return ""

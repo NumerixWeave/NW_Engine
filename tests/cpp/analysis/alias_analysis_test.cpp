@@ -443,8 +443,8 @@ class ArraySignature : public Callable {
 // task. a stays unique to the iteration when b has another scalar type, or is
 // declared with another number of dimensions, element dimensions included:
 // then the two are separate arrays. Otherwise b must be written at the same
-// loop index, in an array of the same element type and shape: then the two
-// are one array or do not overlap. Each case runs with the parameters
+// loop index, in an array of the same element type and shape. This assumes the arguments are
+// the same array or disjoint arrays. Each case runs with the parameters
 // declared by the kernel and without a kernel.
 TEST(UniquelyAccessedPointers, OtherArrayArguments) {
   enum class Other {

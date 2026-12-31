@@ -254,11 +254,10 @@ inline f64 nw_sqrt(f64 x) {
 //   intrinsics, a body carries none. The compiler may then rewrite the
 //   inline form around a function (sqrt(x) * sqrt(x), a maximum with a
 //   known sign); the two forms agree to rounding of the terms.
-//   On CUDA the square root stays one function in both forms. Whether it
-//   is the rounded or the approximate instruction is not stated here: the
-//   module's functions carry the attribute that used to select the
-//   approximate one under every math setting, and what the code generator
-//   makes of it has not been read from the generated code.
+//   On CUDA both forms call the same square root function. Every function
+//   carries the "unsafe-fp-math" attribute, which is meant to select the
+//   approximate instruction. Whether the code generator does so has not
+//   been checked in the generated code.
 //   log in f32 on CUDA: the inline form calls __nv_fast_logf and a body
 //   __nv_logf, two different functions. Their difference is bounded by the
 //   absolute error of the fast one, of the order of one unit of f32 rounding
@@ -1383,8 +1382,8 @@ inline void lu_solve_small(T *x,
 //
 // Time of the equilibrated register form over the general form on a GB10
 // (CUDA, 2^20 points): order 3 0.97 in f64 and 0.82 in f32; order 5 1.02 in
-// f64 and 1.11 in f32 (1.897 against 1.703 ns per point; 1.08 in an earlier
-// run), which is why order 5 in f32 keeps the general form. Orders 2 and 4
+// f64 and 1.11 in f32 (1.897 against 1.703 ns per point), which is why order 5 in f32 keeps the
+// general form. Orders 2 and 4
 // and the unscaled factorization were not timed; they follow the same table.
 // On the CPU of the same machine the register form was slower (ns per point,
 // register / general: order 3 f64 3.585 / 3.052, f32 3.228 / 2.811; order 5

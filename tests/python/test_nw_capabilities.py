@@ -125,7 +125,7 @@ _VERSION_20_OPERATIONS = (
     )
 )
 
-# Fourth-order constants and Mandel conversions with an entry from version 22.
+# Fourth-order constants and Mandel conversions.
 _TENSOR_CONVERSIONS = (
     "identity_t4",
     "sym_projector_t4",
@@ -175,7 +175,7 @@ def _provisional_names(operations, namespace):
 
 def test_capability_description():
     caps = ti.nw.capabilities()
-    assert caps["version"] == ti.nw.CAPABILITIES_VERSION == 86
+    assert caps["version"] == ti.nw.CAPABILITIES_VERSION == 87
     for name in (
         "admissible_rank1_jump",
         "green_strain",
@@ -195,14 +195,11 @@ def test_capability_description():
             assert set(entry["archs"]) == {"arm64", "x64", "cuda"}
         else:
             assert entry["archs"] is None
-        # Version 63: native=True of pk1_to_pk2_pullback asks for the native body;
-        # version 64 adds "auto"; versions 72 and 76 add the keyword to the others.
         assert entry["native"] == (False, True, "auto")
         assert set(entry["native_archs"]) == {"arm64", "x64", "cuda"}
         assert entry.get("native_nodes") == ((4, 8, 10, 20) if name == "hw_increment_velocity" else None)
-        # Version 78.
         assert entry.get("storages") == (("flat81", "t4") if name in ("hw_pk1_tangent", "pk2_to_pk1_tangent") else None)
-    # Version 72: these provisional tensor operations take native=.
+    # These provisional tensor operations take native=.
     for name in ("cofactor", "congruence", "low_rank_update_apply", "sym_outer", "two_point_tangent_apply",
                  "two_point_tangent_apply_isotropic"):
         entry = caps["operations"]["tensors." + name]
@@ -294,8 +291,6 @@ def test_capability_description():
     tensor_names = _stable_names(caps["operations"], "tensors")
     assert tensor_names == helpers | {"tensor4_transform", "tensor4_transform_add", "tensor4_mode2"}
     assert tensor_names <= set(ti.nw.tensors.__all__)
-    # Version 66: six helpers take native=, a native body on the backends of "native_archs".
-    # Version 75: tensor4_apply_left as well.
     with_native = {"tensor4_apply", "tensor4_compose", "tensor4_mode", "acoustic", "voigt_to_mandel", "mandel_to_voigt",
                    "tensor4_apply_left"}
     for name in helpers:
@@ -414,7 +409,7 @@ def test_capability_description():
     assert spectral_names <= set(ti.nw.spectral.__all__)
     local = {"kind": "local", "dtypes": ("f32", "f64"), "archs": None, "derivative": False, "tier": "stable"}
     native = {"native": (False, True, "auto"), "native_archs": ("x64", "arm64", "cuda")}
-    # Version 75: the eigenvalue functions take native= with every method.
+    # The eigenvalue functions take native= with every method.
     native_with_methods = {"sym_eig3", "sym_eigvals3", "principal_values", "sym_expm"}
     for name in with_methods:
         assert caps["operations"]["spectral." + name] == {
@@ -428,13 +423,9 @@ def test_capability_description():
             **local,
             "methods": ("newton", "qdwh", "jacobi"),
             "default_method": "jacobi",
-            # Version 75: native= with the Newton method.
             **native,
             "native_methods": ("newton", "jacobi"),
         }
-    # Version 70: five operations take native=, a native body on the backends of "native_archs".
-    # Version 75: twelve more, derivatives of spectral functions and of the polar rotation, the
-    # exponential of a decomposition with its derivative and the exponential of a skew matrix.
     with_native = {"sym_eigvals3_scaled_jacobi", "spd_log", "dlog_full", "sym_invsqrt", "positive_part",
                    "dsqrt_full", "dsqrt_apply", "dlog_apply", "positive_part_tangent_full",
                    "positive_part_tangent_apply", "eig3_derivative_full", "eig3_derivative_apply",
@@ -479,7 +470,7 @@ def test_pullback_capabilities(name):
                                   "project_gradient_mode", "project_sym_gradient_mode", "isotropic_green_mode"])
 def test_grid_operation_capabilities(name):
     key = "grid." + name
-    # Version 71: every operation of a cell or a bin but the symbol takes native=.
+    # Every operation of a cell or a bin but the symbol takes native=.
     native = {} if name == "derivative_symbol" else {
         "native": (False, True, "auto"), "native_archs": ("x64", "arm64", "cuda")}
     assert ti.nw.capabilities()["operations"][key] == {
@@ -563,7 +554,6 @@ def test_direct_solver():
         "cuda_requires": ("cuDSS 1.0.x", "cuBLAS 13", "NVRTC 13"),
         "matrix_types": ("general", "symmetric"),
         "operands": ("scalar_ndarray", "scalar_field", "aos_vector_field", "aos_matrix_field"),
-        # Version 86: host_threads= on CUDA.
         "host_threads_archs": ("cuda",),
         "host_threads_requires": ("libcudss_mtlayer_gomp.so.1", "libgomp.so.1"),
         "derivative": False,
@@ -585,6 +575,22 @@ def test_distributed_direct_solver():
     assert not ti.nw.supports(key, arch=ti.cpu)
 
 
+def test_external_packs():
+    key = "external.load_pack"
+    assert ti.nw.capabilities()["operations"][key] == {
+        "kind": "runtime",
+        "dtypes": ("f32", "f64", "i32", "i64", "u32", "u64"),
+        "archs": ("x64", "arm64", "cuda"),
+        "schemas": (1,),
+        "derivative": False,
+        "tier": "provisional",
+    }
+    assert ti.nw.supports(key, dtype=ti.u32, arch=ti.cpu)
+    assert ti.nw.supports(key, arch=ti.cuda)
+    assert not ti.nw.supports(key, dtype=ti.f16)
+    assert not ti.nw.supports(key, arch=ti.vulkan)
+
+
 def test_operation_tiers():
     operations = ti.nw.capabilities()["operations"]
     for name, entry in operations.items():
@@ -593,7 +599,7 @@ def test_operation_tiers():
     for name in _VERSION_20_OPERATIONS:
         assert operations[name]["tier"] == "stable", name
     # A provisional operation of a continuum-mechanics module is exported by it.
-    for namespace in ("kinematics", "elements", "grid", "sparse"):
+    for namespace in ("kinematics", "elements", "grid", "sparse", "external"):
         module = getattr(ti.nw, namespace)
         names = _provisional_names(operations, namespace) | _stable_names(operations, namespace)
         if namespace == "sparse" and "direct_solver" in names:
@@ -617,6 +623,7 @@ def test_operation_table_blocks():
         "grid",
         "linalg",
         "sparse",
+        "external",
     }
     seen = set()
     for tier, prefix, block in blocks:
@@ -765,9 +772,6 @@ def test_tensor_actions():
         "congruence",
         "low_rank_update_apply",
     ):
-        # Version 45 lists the values of the on_failure keyword of inverse3_det,
-        # version 63 those of its native keyword and the backends of the native body,
-        # version 64 the value "auto" of that keyword.
         keywords = {}
         if name == "inverse3_det":
             keywords = {"on_failure": ("zero", "nan"), "native": (False, True, "auto"),

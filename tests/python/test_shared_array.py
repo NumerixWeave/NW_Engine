@@ -64,7 +64,8 @@ def test_multiple_shared_array():
     nBlocks = 64
     N = nBlocks * block_dim * 4
     v_arr = np.random.randn(N).astype(np.float32)
-    d_arr = np.random.randn(N).astype(np.float32)
+    # Of one sign: a sum near zero would have a large relative error in f32.
+    d_arr = np.random.rand(N).astype(np.float32)
     a_arr = np.zeros(N).astype(np.float32)
     reference = np.zeros(N).astype(np.float32)
 

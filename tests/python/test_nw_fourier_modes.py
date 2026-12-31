@@ -140,7 +140,8 @@ def _fixture(dtype, name, case):
     if case.get("family", "live") != "live":
         assert not np.any(got)
     bound = BOUND[name] * _eps(dtype) * np.linalg.norm(operand) * (1 if "r" in q else np.linalg.norm(d))
-    # The inputs are dyadic, so they and the scale are exact; the references are rounded once.
+    # The dyadic inputs are exact. The scale uses floating-point norms.
+    # The references are rounded once, which the 4e-16 term covers.
     assert np.linalg.norm(got - expected) <= bound + 4e-16 * np.linalg.norm(expected)
 
 

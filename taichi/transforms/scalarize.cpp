@@ -977,6 +977,14 @@ class GatherScalarizableLocalPointers : public BasicStmtVisitor {
 
   std::unordered_map<Stmt *, bool> is_alloca_scalarizable_;
 
+  void keep_whole(const std::vector<Stmt *> &operands) {
+    for (auto *operand : operands) {
+      if (is_alloca_scalarizable_.count(operand)) {
+        is_alloca_scalarizable_[operand] = false;
+      }
+    }
+  }
+
  public:
   void visit(AllocaStmt *stmt) override {
     if (stmt->ret_type.ptr_removed()->is<TensorType>()) {
@@ -994,16 +1002,17 @@ class GatherScalarizableLocalPointers : public BasicStmtVisitor {
     }
   }
 
-  // A native tensor operation receives the address of each whole operand
-  // variable, so those variables must stay contiguous tensors.
+  // A native tensor operation or an external function receives the address of
+  // each whole operand variable, so those variables must stay contiguous
+  // tensors.
   void visit(NwTensorOpStmt *stmt) override {
-    for (auto *operands : {&stmt->outputs, &stmt->inputs}) {
-      for (auto *operand : *operands) {
-        if (is_alloca_scalarizable_.count(operand)) {
-          is_alloca_scalarizable_[operand] = false;
-        }
-      }
-    }
+    keep_whole(stmt->outputs);
+    keep_whole(stmt->inputs);
+  }
+
+  void visit(ExternalFuncCallStmt *stmt) override {
+    keep_whole(stmt->arg_stmts);
+    keep_whole(stmt->output_stmts);
   }
 
   static std::unordered_set<Stmt *> run(IRNode *node) {

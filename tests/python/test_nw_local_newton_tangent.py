@@ -70,7 +70,7 @@ def test_elimination_solves_every_order(dtype, n):
     m = 11 - n  # 10 columns at order 1, 2 at order 9
     count = 32
     A = np.stack([_well_conditioned(rng, n, 10.0) for _ in range(count)])
-    # Rows and columns of very different size: neither changes the pivots or the verdict.
+    # Both solvers must succeed on these matrices despite the different row and column scales.
     rows, columns = rng.integers(-12, 13, (2, count, n))
     rows[: count // 2] = columns[: count // 2] = 0
     A = np.ldexp(np.ldexp(A, rows[:, :, None]), columns[:, None, :]).astype(_np(dtype)).astype(np.float64)
@@ -143,7 +143,7 @@ def _dependent_rows(dtype, n, count):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("n", ORDERS[1:])
 def test_equal_and_negated_rows_are_singular(dtype, n):
-    # Of 4096 such matrices 11 to 25 passed at every order above 2 while a multiplier could miss 1 by rounding.
+    # Rounding a multiplier away from 1 or -1 can hide dependent rows.
     A = _dependent_rows(dtype, n, 4096)
     status, X, reference = _solve(dtype, A, np.ones((len(A), n, 1)), np.ones(len(A)))
     assert np.all(reference == nws.STATUS_ZERO_PIVOT)

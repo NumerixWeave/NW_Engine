@@ -82,10 +82,10 @@ const CompiledKernelData &KernelCompilationManager::load_or_compile(
     const DeviceCapabilityConfig &caps,
     const Kernel &kernel_def,
     bool allow_ptx) {
-  auto cache_mode = get_cache_mode(compile_config, kernel_def);
   taichi::ScopedProfiler key_profiler("kcm_make_kernel_key");
   const auto kernel_key = make_kernel_key(compile_config, caps, kernel_def);
   key_profiler.stop();
+  const auto cache_mode = get_cache_mode(compile_config, kernel_def);
   taichi::ScopedProfiler lookup_profiler("kcm_try_load_cached_kernel");
   bool ptx_eligible = false;
 #if defined(TI_WITH_CUDA)
@@ -420,7 +420,8 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
 CacheData::CacheMode KernelCompilationManager::get_cache_mode(
     const CompileConfig &compile_config,
     const Kernel &kernel_def) {
-  return compile_config.offline_cache && kernel_def.ir_is_ast()
+  return compile_config.offline_cache && kernel_def.ir_is_ast() &&
+                 !kernel_def.calls_shared_object
              ? CacheData::MemAndDiskCache
              : CacheData::MemCache;
 }

@@ -31,7 +31,8 @@ class CompileTaichiFunctions : public BasicStmtVisitor {
                                  target_stage_);
         func->ir->accept(this);
       } catch (...) {
-        // The callers fail too. Their own stage no longer leads to the callee.
+        // Keep the error so callers and later uses of the partly lowered body fail
+        // consistently.
         func->set_compile_error(std::current_exception());
         throw;
       }

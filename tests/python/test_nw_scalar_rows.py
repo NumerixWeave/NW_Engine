@@ -78,7 +78,8 @@ def test_rows_are_symmetric_and_match_the_blocks(dtype):
 @test_utils.test(arch=[ti.cpu, ti.cuda], fast_math=False)
 @pytest.mark.parametrize("dtype", [ti.f32, ti.f64])
 def test_rows_from_the_geometry_of_each_element(dtype):
-    """The two loops of the docstring give the blocks of each element, and the status of a collapsed one."""
+    """The two loops in the docstring of elements.scalar_mass_row give the blocks of
+    each element, and STATUS_SINGULAR for a collapsed one."""
     fp = np.float32 if dtype == ti.f32 else np.float64
     rng = np.random.default_rng(78)
     n, nq, count, capacity, conductivity = 4, 2, 3, 1.5, 2.5

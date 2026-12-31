@@ -2,11 +2,8 @@
 # Version 2.0; see LICENSE.
 """Stencils and spectral-space operators on regular grids.
 
-Scope: conservative diffusion, the Laplacian and the shifted Helmholtz
-operator, gradients and divergences, coupled transport, box means of
-squares, periodic and compact finite differences evaluated one cell at a
-time, and, per Fourier bin, Fourier symbols, projectors, the acoustic
-inverse and Green operator actions.
+Scope: conservative diffusion, Fourier derivative symbols, gradients and their adjoints,
+gradient projections and isotropic Green operator actions.
 
 Operations, called inside kernels and ``ti.func``:
 
@@ -55,7 +52,7 @@ Conventions shared by every operation of the module:
   ``ti.template()``, shape values ``N[qp, a]``, reference gradients
   ``dN_dxi[qp, a, d]``, weights ``w[qp]`` and connectivity ``conn[e, a]``.
 * Arithmetic is done in the dtype of the operands (f32 or f64); constants are
-  formed in that dtype and nothing is promoted to a wider type.
+  formed in that dtype. One exception is that ``compact_diffusion_into`` scales mass in f64.
 * Symmetric second-order tensors as 6-vectors and fourth-order tensors as 6x6
   matrices use the pair order of :data:`taichi.nw.tensors.MANDEL_PAIRS`
   (``xx, yy, zz, xy, xz, yz``). An operation that takes or returns another
@@ -76,7 +73,7 @@ Conventions shared by every operation of the module:
   gathers the patch, so indexing, boundaries and halos stay with the caller.
 
 Status codes (i32, values from ``taichi.nw._status``): ``STATUS_OK`` 0,
-``STATUS_NONFINITE`` 2 (an infinite or NaN operand was read),
+``STATUS_NONFINITE`` 2 (nonfinite operand or Green operator result),
 ``STATUS_SINGULAR`` 19 (elastic constants without a Green operator),
 ``STATUS_BAD_SPACING`` 21 (a finite grid spacing at or below zero; an
 infinite or NaN spacing is ``STATUS_NONFINITE``).
@@ -340,7 +337,8 @@ def diffusion_row(D, u, h, *, scheme="compact", native=False):
     or ``3`` (27). ``D_o`` and ``u_o`` denote the entries ``p(o)`` of the
     offset ``o``; ``0`` is the centre and ``e_a`` the unit offset along axis
     ``a``. ``h`` is the grid spacing: a Python number or a scalar of the
-    patch dtype, for every axis, or, with ``scheme="compact"`` only, a Python
+    patch dtype, for every axis, or, with compact diffusion or one-dimensional isotropic
+    diffusion, a Python
     sequence of ``d`` numbers or a ``d``-vector of the patch dtype,
     ``h_a`` per axis. ``scheme`` is a Python string.
 
@@ -383,7 +381,7 @@ def diffusion_row(D, u, h, *, scheme="compact", native=False):
     Each scheme is exact for ``D`` affine and ``u`` quadratic in the cell
     coordinates ``x_a = o_a h_a``: ``value = D_0 * lap(u) + grad D . grad u``.
     The isotropic weights are derived for one spacing on every axis, so that
-    scheme takes a scalar ``h`` only.
+    scheme takes a scalar ``h`` in two or three dimensions.
 
     Patch entries the scheme does not read never enter the arithmetic and may
     hold any value: the diagonal entries for ``"compact"`` and the eight
@@ -412,11 +410,11 @@ def diffusion_row(D, u, h, *, scheme="compact", native=False):
     or a run-time spacing, is infinite or NaN; otherwise
     ``STATUS_BAD_SPACING`` (21) when a run-time spacing is ``<= 0``;
     otherwise ``STATUS_OK`` (0). The value is the formula above in every
-    case (an infinite or NaN operand gives an infinite or NaN value, a
-    negative spacing the value of its magnitude); the status only reports.
+    case. Infinite spacing can give zero with ``STATUS_NONFINITE``. Negative spacing gives the
+    same value as its magnitude.
     A positive f32 run-time spacing below the smallest normal number counts
-    as zero on CUDA, which flushes such numbers (status 21), and is accepted
-    on the CPU (status 0 with an infinite or NaN value), in both forms.
+    as zero on processors that flush subnormal inputs (status 21). CPUs that preserve these
+    inputs return status 0 with an infinite or NaN value.
     A negative ``D`` is not an error. The value does not depend on the
     status computation, so a caller that discards the status leaves it to
     dead-code elimination.
@@ -426,7 +424,7 @@ def diffusion_row(D, u, h, *, scheme="compact", native=False):
     dtype (about 1.2e-38 in f32), a ``scheme`` that is
     not ``"compact"`` or ``"isotropic"``, patches of different lengths,
     dtypes or a non-float dtype, a spacing of another dtype, or a per-axis
-    spacing with ``"isotropic"`` raise ``TaichiTypeError`` (``scheme``:
+    spacing with ``"isotropic"`` in two or three dimensions raise ``TaichiTypeError`` (``scheme``:
     ``TaichiSyntaxError``) when the kernel is compiled. Inside kernels and
     ``ti.func`` only.
 

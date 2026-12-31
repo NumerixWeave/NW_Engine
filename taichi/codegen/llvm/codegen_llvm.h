@@ -3,11 +3,15 @@
 // The LLVM backend for CPUs/NVPTX/AMDGPU
 #pragma once
 
+#include <map>
+#include <memory>
 #include <set>
+#include <string>
 #include <unordered_map>
 
 #ifdef TI_WITH_LLVM
 
+#include "taichi/ir/external_bitcode.h"
 #include "taichi/ir/ir.h"
 #include "taichi/codegen/llvm/llvm_codegen_utils.h"
 #include "taichi/codegen/llvm/llvm_compiled_data.h"
@@ -61,7 +65,12 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
   std::vector<OffloadedTask> offloaded_tasks;
   llvm::BasicBlock *func_body_bb;
   llvm::BasicBlock *final_block;
+  // Hashes of the external bitcode linked into |module|.
   std::set<std::string> linked_modules;
+  // The bitcode that defines each external symbol of |module| that keeps its
+  // own name. See link_external_bitcode().
+  std::map<std::string, std::shared_ptr<const ExternalBitcode>>
+      external_symbols;
   bool returned{false};
   std::unordered_set<int> used_tree_ids;
   std::unordered_set<int> struct_for_tls_sizes;
@@ -403,6 +412,9 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
   void visit(LoopUniqueStmt *stmt) override;
 
   void visit_call_bitcode(ExternalFuncCallStmt *stmt);
+
+  // Links the bitcode of |stmt| into |module|, once per task.
+  void link_external_bitcode(ExternalFuncCallStmt *stmt);
 
   void visit_call_shared_object(ExternalFuncCallStmt *stmt);
 

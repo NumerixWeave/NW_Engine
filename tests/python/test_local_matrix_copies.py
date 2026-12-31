@@ -715,3 +715,66 @@ def test_final_ir_has_no_copy_of_the_gradients(capfd):
     assert counts, "no IR with the variable was printed"
     # Some with the copies of the arguments, the last one without.
     assert max(counts) > 1 and counts[-1] == 1, counts
+
+
+LOGARITHM = re.compile(r" = log \$\d+")
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], print_ir=True, offline_cache=False)
+def test_final_ir_computes_the_logarithms_once(capfd):
+    """A matrix filled in a loop that is not static, read by constant indices in two functions.
+
+    The matrix stays in memory, but the arguments of the functions become
+    scalars. The second function reads its argument in a loop: loads from memory
+    are merged only within straight-line code, so without the copies the
+    logarithms would be computed again there.
+    """
+    x = ti.field(ti.f32, shape=(2, 3))
+    values = np.array([[1, 2, 3], [4, 5, 6]], np.float32)
+    x.from_numpy(values)
+
+    @ti.func
+    def weighted(c):
+        return ti.log(c[0]) + 2.0 * ti.log(c[1]) + 3.0 * ti.log(c[2])
+
+    @ti.func
+    def repeated(c, n):
+        s = 0.0
+        for j in range(n):
+            s += (j + 1) * ti.log(c[0]) + ti.log(c[1]) - j * ti.log(c[2])
+        return s
+
+    logs = np.log(2.0 * values.astype(np.float64))
+    expected = logs @ [1, 2, 3] + logs @ [10, 4, -6]
+
+    def final_logarithms(scalars):
+        out = ti.field(ti.f32, shape=2)
+
+        @ti.kernel
+        def run(n: ti.i32):
+            for k in range(2):
+                c = ti.Vector([0.0, 0.0, 0.0])
+                if ti.static(scalars):
+                    for i in ti.static(range(3)):
+                        c[i] = 2.0 * x[k, i]
+                else:
+                    for i in range(3):
+                        c[i] = 2.0 * x[k, i]
+                a = weighted(c)
+                b = repeated(c, n)
+                out[k] = a + b
+
+        capfd.readouterr()
+        run(4)
+        blocks = BLOCK_START.split(capfd.readouterr().out)[1:]
+        np.testing.assert_allclose(out.to_numpy(), expected, rtol=1e-5)
+        # Every pass prints the IR; the last one with logarithms is the final IR
+        # of the loop.
+        counts = [len(LOGARITHM.findall(block)) for block in blocks]
+        counts = [count for count in counts if count > 0]
+        assert counts, "no IR with a logarithm was printed"
+        return counts[-1]
+
+    with_scalars = final_logarithms(True)
+    with_matrix = final_logarithms(False)
+    assert with_matrix <= with_scalars, (with_matrix, with_scalars)

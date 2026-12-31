@@ -358,8 +358,7 @@ def action_case(row, count, fp, dtype, rng):
 
 # T-inverse3-nan: the op with on_failure="nan". T-inverse3-wrapped: the op
 # with the default zero fill, then a runtime branch (if the status is not zero)
-# that overwrites the inverse with NaN, as a consumer that detects failure by
-# non-finite values wrote it before capability version 45. The "op" paths of
+# that writes NaN for callers that detect nonfinite values. The "op" paths of
 # these two rows measure what the keyword saves. Point p is singular (a zero
 # last row) when p % INVERSE3_FAILURE_PERIOD is the last index, in all three
 # rows; benchmark() checks and then masks those points before comparing.
@@ -412,7 +411,8 @@ def inverse3_case(row, n, fp, dtype, rng):
 def inverse3_mask(row, path, values, failing):
     """Check the failing points of an "op" path, then zero their inverse and
     status in every path, where stock inversion is not finite and reports no
-    status, so the remaining points are compared as before."""
+    status. The inverse and status of singular points then compare equal.
+    Their determinants are still compared."""
     if path == "op":
         code, bits = values["status"], values["inverse"].view(np.uint32 if values["inverse"].dtype == np.float32 else np.uint64)
         if np.any(code[~failing]) or np.any(code[failing] != INVERSE3_STATUS_SINGULAR):
@@ -3774,7 +3774,7 @@ def reference_volumes(conn, x, derivatives, weight, dtype):
 def mesh_case(row, points, fp, dtype, rng, path):
     """Internal force of a total-Lagrangian element pass under different numberings, layouts and caches.
 
-    Every path gathers coordinates and displacements, evaluates each point (gradient, stress,
+    Each force path gathers coordinates and displacements, evaluates each point (gradient, stress,
     stored volume, stress written back) and adds the element force to shared nodes. The
     "meshlaw" rows add a fixed number of local iterations and a state of MESH_HISTORY values
     read and written per point, as an inelastic law would.
@@ -3795,8 +3795,8 @@ def mesh_case(row, points, fp, dtype, rng, path):
                  cached per patch (the cache does not take vector attributes)
       meshfor-nocache  the same loop without cached attributes; the index map of the
                  vertices stays cached
-      copy       the loads and stores of reference without arithmetic
-      gather     the nodal loads of reference only, no scatter and no point data
+      copy       add coordinates, displacements and volume without evaluating the material law
+      gather     sum nodal values into the first stress slot without scattering forces
     Results are compared in the numbering of the row.
     """
     family, kind, numbering = row.split("-")

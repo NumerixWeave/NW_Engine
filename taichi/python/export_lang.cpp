@@ -3,6 +3,7 @@
 // Bindings for the python frontend
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include "taichi/ir/snode.h"
@@ -18,6 +19,7 @@
 #include "fp16.h"
 
 #include "taichi/ir/expression_ops.h"
+#include "taichi/ir/external_bitcode.h"
 #include "taichi/ir/frontend_ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/program/graph_builder.h"
@@ -299,6 +301,47 @@ void export_lang(py::module &m) {
       .value("mesh_local", SNodeAccessFlag::mesh_local)
       .export_values();
 
+  py::class_<ExternalBitcode, std::shared_ptr<ExternalBitcode>>(
+      m, "ExternalBitcode")
+      .def_static("load", &ExternalBitcode::load, py::arg("bytes"),
+                  py::arg("name"), py::arg("arch"))
+      .def_readonly("hash", &ExternalBitcode::hash)
+      .def_readonly("name", &ExternalBitcode::name)
+      // The arguments are names of primitive types, such as "f64". Returns
+      // the message or None.
+      .def("call_error",
+           [](const ExternalBitcode &self, const std::string &owner,
+              const std::string &function,
+              const std::vector<std::string> &types)
+               -> std::optional<std::string> {
+             std::vector<ExternalArgument> arguments;
+             for (const auto &type : types) {
+               arguments.push_back(
+                   {ExternalElement{type[0] == 'f', std::stoi(type.substr(1))},
+                    type});
+             }
+             const auto error = self.call_error(owner, function, arguments);
+             return error ? std::make_optional(error->message) : std::nullopt;
+           })
+      .def("contents", [](const ExternalBitcode &self) {
+        const auto exports = self.exports.value_or(ExternalBitcode::Exports{});
+        py::dict contents;
+        contents["symbols"] = exports.symbols;
+        contents["undefined"] = exports.undefined;
+        contents["mutable_globals"] = exports.mutable_globals;
+        contents["inline_assembly"] = exports.inline_assembly;
+        contents["indirect_calls"] = exports.indirect_calls;
+        contents["atomics"] = exports.atomics;
+        std::vector<std::string> variadic;
+        for (const auto &[name, function] : exports.functions) {
+          if (function.is_variadic) {
+            variadic.push_back(name);
+          }
+        }
+        contents["variadic"] = variadic;
+        return contents;
+      });
+
   // Export ASTBuilder
   py::class_<ASTBuilder>(m, "ASTBuilder")
       .def("make_id_expr", &ASTBuilder::make_id_expr)
@@ -318,7 +361,16 @@ void export_lang(py::module &m) {
       .def("expr_snode_append", &ASTBuilder::snode_append)
       .def("expr_snode_is_active", &ASTBuilder::snode_is_active)
       .def("expr_snode_length", &ASTBuilder::snode_length)
-      .def("insert_external_func_call", &ASTBuilder::insert_external_func_call)
+      .def("insert_external_func_call",
+           [](ASTBuilder *self, std::size_t func_addr,
+              const std::string &source,
+              std::shared_ptr<ExternalBitcode> bitcode,
+              const std::string &funcname, const ExprGroup &args,
+              const ExprGroup &outputs, const DebugInfo &dbg_info) {
+             self->insert_external_func_call(func_addr, source,
+                                             std::move(bitcode), funcname, args,
+                                             outputs, dbg_info);
+           })
       .def("insert_nw_tensor_op",
            [](ASTBuilder *self, const std::string &op_name,
               const ExprGroup &inputs, int inline_policy,
@@ -1322,6 +1374,12 @@ void export_lang(py::module &m) {
     if (key == "cuda_compute_capability") {
 #if defined(TI_WITH_CUDA)
       return CUDAContext::get_instance().get_compute_capability();
+#else
+      TI_NOT_IMPLEMENTED
+#endif
+    } else if (key == "cuda_emitted_compute_capability") {
+#if defined(TI_WITH_CUDA)
+      return CUDAContext::get_instance().get_emitted_compute_capability();
 #else
       TI_NOT_IMPLEMENTED
 #endif

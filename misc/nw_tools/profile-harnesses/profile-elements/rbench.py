@@ -21,9 +21,8 @@ HERE = Path(__file__).resolve().parent
 if "NW_PUBLIC" not in os.environ:
     sys.exit("set NW_PUBLIC to the root of a NumerixWeave source tree")
 PUBLIC = Path(os.environ["NW_PUBLIC"]).resolve()
-# TI_* settings the workers choose themselves. They are removed from the worker
-# environment because Taichi lets TI_* variables override ti.init arguments;
-# every other TI_* variable is passed through.
+# Clear these settings because TI_ARCH can override the requested backend.
+# Other TI_* variables, such as compiler switches, are passed through.
 CONTROLLED_TI = ("TI_ARCH", "TI_DEFAULT_FP", "TI_FAST_MATH", "TI_ENABLE_FALLBACK",
                  "TI_OFFLINE_CACHE", "TI_OFFLINE_CACHE_FILE_PATH")
 

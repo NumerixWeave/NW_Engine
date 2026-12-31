@@ -4,10 +4,10 @@
 "== engine scoped profiler" marker line, over all profiler threads.
 
 Usage: prof_parse.py PYTEST_LOG [--depth N]
-Prints (1) the top-level scopes summed over threads, (2) every scope path up
+Prints (1) the top-level scopes summed over threads, (2) each reported scope path up
 to depth N (default 3) summed over threads, (3) per scope name the seconds of
 its outermost occurrences (an occurrence nested inside a scope of the same
-name is not counted twice), with call counts.
+name is not counted twice), with call counts. Lists (2) and (3) omit totals below 0.05 s.
 """
 import collections, re, sys
 

@@ -13,7 +13,9 @@ import numpy as np
 from callers import setup, yld_fixture
 
 HERE = Path(__file__).resolve().parent
-# TI_* settings the worker chooses itself; every other TI_* variable is passed through.
+# Clear these settings because TI_ARCH can override the requested backend. Set TI_CACHE_HOME per
+# worker.
+# Other TI_* variables, such as compiler switches, are passed through.
 CONTROLLED_TI = ("TI_ARCH", "TI_DEFAULT_FP", "TI_FAST_MATH", "TI_OFFLINE_CACHE", "TI_OFFLINE_CACHE_FILE_PATH")
 
 

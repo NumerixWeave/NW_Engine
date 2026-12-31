@@ -130,8 +130,7 @@ std::string cuda_mattrs() {
 }
 
 std::string JITSessionCUDA::ptx_stamp() const {
-  // Version 2: loop unrolling on by default, and the pipeline switches in the
-  // stamp.
+  // Increment this when PTX changes without a change to the other stamp fields.
   constexpr int kCudaPtxCodegenVersion = 2;
   auto &context = CUDAContext::get_instance();
   return fmt::format("{}:{}:{}:{}:{}:{}", kCudaPtxCodegenVersion,
@@ -253,8 +252,9 @@ std::string JITSessionCUDA::compile_module_to_ptx(
   // passes.
   const auto kFTZDenorms = 1;
 
-  // Insert a module flag for the FTZ handling.
-  module->addModuleFlag(llvm::Module::Override, "nvvm-reflect-ftz",
+  // Set the module flag for the FTZ handling, also if a linked library brought
+  // one: two flags of one name make the module invalid.
+  module->setModuleFlag(llvm::Module::Override, "nvvm-reflect-ftz",
                         kFTZDenorms);
 
   if (kFTZDenorms) {

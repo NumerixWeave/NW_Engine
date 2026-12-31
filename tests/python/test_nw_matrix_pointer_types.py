@@ -8,9 +8,6 @@ memory. The optimisation passes must neither treat two of them as one pointer
 (the address of a matrix is also the address of its first component) nor treat
 them as unrelated memory. A NumPy model runs the same accesses in order and
 gives the expected values. All values are small integers, so f32 is exact.
-
-Before the pointers were told apart, some of these kernels ended the process.
-Run the file with one process per test (pytest-xdist) to compare such a build.
 """
 
 import itertools

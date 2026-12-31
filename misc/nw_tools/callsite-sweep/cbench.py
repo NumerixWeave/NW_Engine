@@ -38,9 +38,9 @@ LINE = re.compile(r"^( *)(\d+\.\d+) *(ns|us|ms|s|m|h) +(?:\d+\.\d+% +)?(.*?) *\[
 WRAPPERS = {"compile_kernel", "kcm_compile_and_cache_kernel", "compile_to_offloads",
             "compile_kernel_to_module", "full_simplify", "offload_to_executable",
             "codegen_compile_task", "codegen_run_and_wait_for_tasks"}
-# TI_* settings the workers choose themselves. They are removed from the worker
-# environment because Taichi lets TI_* variables override ti.init arguments;
-# every other TI_* variable is passed through.
+# Clear these settings because TI_ARCH can override the requested backend. Set TI_CACHE_HOME and
+# TI_NW_CUDA_JIT_STATS per worker.
+# Other TI_* variables, such as compiler switches, are passed through.
 CONTROLLED_TI = ("TI_ARCH", "TI_OFFLINE_CACHE", "TI_OFFLINE_CACHE_FILE_PATH", "TI_FAST_MATH",
                  "TI_DEFAULT_FP")
 

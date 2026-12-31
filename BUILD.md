@@ -82,8 +82,8 @@ done
 The diversion also holds across package upgrades. Running the same loop with
 `--remove` in place of `--add` puts the headers back.
 
-The recipe produces `dist/nw_engine-0.2.0-*.whl`. Its distribution name is
-`nw-engine` and its version `0.2.0` comes from `nw_engine_version.txt`.
+The recipe produces `dist/nw_engine-0.2.1.dev1-*.whl`. Its distribution name is
+`nw-engine` and its version `0.2.1.dev1` comes from `nw_engine_version.txt`.
 The package it installs is still imported as `taichi`, and
 `taichi.__version__` still reports the upstream Taichi version `1.7.4`
 from `version.txt`. Read the fork's own version with
@@ -166,7 +166,7 @@ print(
 Run `python smoke.py` for CPU and `TI_SMOKE_ARCH=cuda python smoke.py` on a
 CUDA host. The upstream version check is off by default in this fork; set
 `TI_ENABLE_VERSION_CHECK=ON` to enable it. The first printed value is the NW
-Engine version from `nw_engine_version.txt` (currently `0.2.0`) and the second the Taichi version (`(1, 7, 4)`); if
+Engine version from `nw_engine_version.txt` (currently `0.2.1.dev1`) and the second the Taichi version (`(1, 7, 4)`); if
 `metadata.version("nw-engine")` raises `PackageNotFoundError`, the
 environment is not using the fork wheel. Record the wheel hash, compiler
 version, source commit, platform, driver, and backend. The CUDA smoke test

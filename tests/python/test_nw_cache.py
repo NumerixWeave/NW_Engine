@@ -183,7 +183,7 @@ def test_inverse_flags_each_miss_once_and_are_loaded_again(tmp_path, arch, flags
 
     try:
         others = [other for other in _INVERSE_FLAGS if other != flags]
-        # The first process also caches the kernels that read the fields back; they are the
+        # The first initialization also caches the kernels that read the fields back; they are the
         # same for every value, so each later value adds the one file of its own kernel.
         files = compile_and_run(*others[0])
         assert files

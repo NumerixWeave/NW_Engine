@@ -319,7 +319,7 @@ def test_fbar_native_statements(kind, monkeypatch):
 
 
 def _hexahedron_points(count):
-    """A distorted hexahedron, small displacements and ``count`` points; the derivative rows sum to zero."""
+    """A distorted hexahedron, small displacements and ``count`` points; the derivative columns sum to zero."""
     rng = np.random.default_rng(count)
     signs = np.array([[x, y, z] for z in (-1, 1) for y in (-1, 1) for x in (-1, 1)], dtype=float)
     factors = 1 + signs * rng.uniform(-0.9, 0.9, size=(count, 1, 3))
@@ -391,7 +391,7 @@ def test_fbar_sums_many_points(native, dtype, count):
 
 def _failing_tables(X, U, D):
     """Tables of a point that fails, as (table, status): nonfinite, mirrored and singular map, inverted deformation."""
-    # Rows of zero sum with the map I and det F = -1.
+    # The derivative columns sum to zero, the map is I and det F = -1.
     conditions = np.vstack((X.T, U.T, np.ones(8)))
     inverted = np.linalg.lstsq(conditions, np.vstack((np.eye(3), np.diag([-2.0, 0, 0]), np.zeros(3))), rcond=None)[0]
     return [(np.full_like(D[0], np.nan), el.STATUS_NONFINITE), (D[0][:, [1, 0, 2]], el.STATUS_INVERTED),

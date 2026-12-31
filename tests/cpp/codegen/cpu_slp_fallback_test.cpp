@@ -569,8 +569,8 @@ std::string print(const llvm::Module &module) {
   return stream.str();
 }
 
-// The CPU pipeline as it ran before a broken result was optimised again:
-// one attempt with SLP vectorization, the module verified once.
+// Run the CPU pipeline once, with or without SLP vectorization, and return
+// the printed module. The module is not verified here.
 std::string optimize_once(llvm::Module &module,
                           llvm::TargetMachine &target_machine,
                           bool slp_vectorization) {

@@ -2,6 +2,11 @@
 
 #include "offline_cache_util.h"
 
+#include <sstream>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 #include "taichi/ir/expr.h"
 #include "taichi/ir/frontend_ir.h"
 #include "taichi/ir/ir.h"
@@ -419,14 +424,17 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
     // now
     emit(StmtOpCode::FrontendExternalFuncStmt);
     if (stmt->so_func != nullptr) {
+      // The generated code holds this address.
+      calls_shared_object_ = true;
       emit(ExternalFuncType::SO);
+      emit(reinterpret_cast<std::size_t>(stmt->so_func));
     } else if (!stmt->asm_source.empty()) {
       emit(ExternalFuncType::ASM);
       emit(stmt->asm_source);
     } else {
       ptx_safe_ = false;
       emit(ExternalFuncType::BC);
-      emit(stmt->bc_filename);
+      emit(stmt->bitcode->hash);
       emit(stmt->bc_funcname);
     }
     emit(stmt->args);
@@ -450,24 +458,49 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
     emit(stmt->inputs);
   }
 
-  static bool run(IRNode *ast, std::ostream *os, const CompileConfig &config) {
+  static AstCacheTraits run_kernel(IRNode *ast,
+                                   std::ostream *os,
+                                   const CompileConfig &config) {
     ASTSerializer serializer(os, config);
     ast->accept(&serializer);
-    serializer.emit_dependencies();
-    return serializer.ptx_safe_;
+    serializer.emit_real_functions();
+    serializer.emit_snode_trees_and_strings();
+    return {serializer.ptx_safe_, serializer.calls_shared_object_};
+  }
+
+  static FunctionAstData run_function(const Function &func,
+                                      const CompileConfig &config) {
+    std::ostringstream oss;
+    ASTSerializer serializer(&oss, config);
+    const auto signature = get_offline_cache_key_of_signature(func);
+    serializer.emit(static_cast<std::size_t>(signature.size()));
+    serializer.emit_bytes(reinterpret_cast<const char *>(signature.data()),
+                          signature.size());
+    func.ir->accept(&serializer);
+    serializer.emit_snode_trees_and_strings();
+    return {oss.str(), std::move(serializer.real_funcs_),
+            serializer.calls_shared_object_};
   }
 
  private:
-  void emit_dependencies() {
-    // Serialize dependent real-functions
-    emit(real_funcs_.size());
-    for (auto &[func, id] : real_funcs_) {
-      if (auto &ast_str = func->try_get_ast_serialization_data();
-          ast_str.has_value()) {
-        emit_bytes(ast_str->c_str(), ast_str->size());
-      }
+  // Writes every real function that the kernel reaches, in the order in which
+  // they are first named. Writing the callees of one may append others.
+  void emit_real_functions() {
+    for (std::size_t i = 0; i < real_funcs_.size(); ++i) {
+      const auto &ast = real_funcs_[i]->try_get_ast_serialization_data();
+      TI_ERROR_IF(!ast.has_value(),
+                  "The real function {} has no body built from an AST, so no "
+                  "cache key can be made for a kernel that calls it.",
+                  real_funcs_[i]->get_name());
+      calls_shared_object_ = calls_shared_object_ || ast->calls_shared_object;
+      emit(static_cast<std::size_t>(ast->data.size()));
+      emit_bytes(ast->data.data(), ast->data.size());
+      emit(ast->callees);
     }
+    emit(static_cast<std::size_t>(real_funcs_.size()));
+  }
 
+  void emit_snode_trees_and_strings() {
     // Serialize snode_trees(Temporary: using offline-cache-key of SNode)
     // Note: The result of serializing snode_tree_roots_ is not parsable now
     emit(static_cast<std::size_t>(snode_tree_roots_.size()));
@@ -560,14 +593,11 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
     // A real function can have an opaque serialized body.
     ptx_safe_ = false;
     TI_ASSERT(func);
-    auto iter = real_funcs_.find(func);
-    if (iter != real_funcs_.end()) {
-      emit(iter->second);
-    } else {
-      auto [iter, ok] = real_funcs_.insert({func, real_funcs_.size()});
-      TI_ASSERT(ok);
-      emit(iter->second);
+    auto [iter, is_new] = real_func_ids_.try_emplace(func, real_funcs_.size());
+    if (is_new) {
+      real_funcs_.push_back(func);
     }
+    emit(iter->second);
   }
 
   void emit(const TypedConstant &val) {
@@ -727,18 +757,27 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
   bool emit_traces_;
   std::unordered_map<std::string, std::size_t> trace_ids_;
   bool ptx_safe_{true};
+  bool calls_shared_object_{false};
   std::vector<const SNode *> snode_tree_roots_;
   std::unordered_map<const SNode *, std::string> snode_key_cache_;
-  std::map<Function *, std::size_t> real_funcs_;
+  // Real functions in the order in which they are first named, and the position
+  // of each. The order must not depend on addresses.
+  std::vector<Function *> real_funcs_;
+  std::unordered_map<Function *, std::size_t> real_func_ids_;
   std::vector<char> string_pool_;
 };
 
 }  // namespace
 
-bool gen_offline_cache_key(IRNode *ast,
-                           std::ostream *os,
-                           const CompileConfig &config) {
-  return ASTSerializer::run(ast, os, config);
+AstCacheTraits gen_offline_cache_key(IRNode *ast,
+                                     std::ostream *os,
+                                     const CompileConfig &config) {
+  return ASTSerializer::run_kernel(ast, os, config);
+}
+
+FunctionAstData serialize_function(const Function &func,
+                                   const CompileConfig &config) {
+  return ASTSerializer::run_function(func, config);
 }
 
 }  // namespace taichi::lang
